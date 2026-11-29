@@ -243,3 +243,113 @@ async def test_lesson_not_found_returns_404() -> None:
         )
         assert res.status_code == 404
         assert res.json()["error"]["code"] == "LESSON_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_lesson_without_transcript_returns_empty_list_and_ordered_segments() -> None:
+    """GET /api/lessons/{id} returns [] when no transcript exists and preserves segment_index order (D2.01)."""
+    _student, token = await _create_user(UserRole.STUDENT)
+    suffix = uuid4().hex[:6]
+
+    async with async_session_factory() as session:
+        category = Category(name=f"Cat Empty {suffix}", slug=f"cat-empty-{suffix}")
+        session.add(category)
+        await session.flush()
+
+        course = Course(
+            title=f"Course Empty {suffix}",
+            price=0,
+            status=CourseStatus.PUBLISHED,
+            category_id=category.id,
+        )
+        session.add(course)
+        await session.flush()
+
+        chapter = Chapter(course_id=course.id, title="Ch 1", order_index=0)
+        session.add(chapter)
+        await session.flush()
+
+        lesson_no_t = Lesson(
+            course_id=course.id,
+            chapter_id=chapter.id,
+            title="Lesson No Transcript",
+            order_index=0,
+            duration_seconds=120.0,
+            is_trial_allowed=True,
+        )
+        lesson_ord = Lesson(
+            course_id=course.id,
+            chapter_id=chapter.id,
+            title="Lesson Ordered Transcript",
+            order_index=1,
+            duration_seconds=120.0,
+            is_trial_allowed=True,
+        )
+        session.add_all([lesson_no_t, lesson_ord])
+        await session.flush()
+
+        vid1 = Video(
+            id=uuid4(),
+            lesson_id=lesson_no_t.id,
+            original_filename="no_t.mp4",
+            file_size_bytes=1024,
+            mime_type="video/mp4",
+            hls_master_url=f"https://cdn.example.com/hls/{uuid4()}/master.m3u8",
+            duration_seconds=120.0,
+            overall_status=VideoOverallStatus.COMPLETED,
+        )
+        vid2 = Video(
+            id=uuid4(),
+            lesson_id=lesson_ord.id,
+            original_filename="ord.mp4",
+            file_size_bytes=1024,
+            mime_type="video/mp4",
+            hls_master_url=f"https://cdn.example.com/hls/{uuid4()}/master.m3u8",
+            duration_seconds=120.0,
+            overall_status=VideoOverallStatus.COMPLETED,
+        )
+        session.add_all([vid1, vid2])
+        await session.flush()
+
+        transcript = Transcript(lesson_id=lesson_ord.id, video_id=vid2.id, language="vi", version=1)
+        session.add(transcript)
+        await session.flush()
+
+        session.add_all(
+            [
+                TranscriptSegment(
+                    transcript_id=transcript.id,
+                    segment_index=1,
+                    start_time=5.0,
+                    end_time=10.0,
+                    text="Đoạn thứ hai",
+                ),
+                TranscriptSegment(
+                    transcript_id=transcript.id,
+                    segment_index=0,
+                    start_time=0.0,
+                    end_time=5.0,
+                    text="Đoạn đầu tiên",
+                ),
+            ]
+        )
+        await session.commit()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+        res_empty = await ac.get(
+            f"/api/lessons/{lesson_no_t.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert res_empty.status_code == 200
+        assert res_empty.json()["transcript"] == []
+
+        res_ord = await ac.get(
+            f"/api/lessons/{lesson_ord.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert res_ord.status_code == 200
+        assert res_ord.json()["transcript"] == [
+            {"start": 0.0, "end": 5.0, "text": "Đoạn đầu tiên"},
+            {"start": 5.0, "end": 10.0, "text": "Đoạn thứ hai"},
+        ]

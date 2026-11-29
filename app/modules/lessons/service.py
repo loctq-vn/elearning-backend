@@ -27,6 +27,7 @@ from app.modules.lessons.schemas import (
     ReorderResponse,
     TranscriptSegmentOut,
 )
+from app.modules.transcripts.repository import TranscriptRepository
 
 ALLOWED_VIDEO_TYPES = {
     "video/mp4",
@@ -392,7 +393,7 @@ class LessonService:
         last_position = await self.repo.get_user_watch_position(lesson.id, current_user.id)
 
         # Subtitle / Transcripts
-        segments = await self.repo.get_lesson_transcript_segments(lesson.id)
+        segments = await TranscriptRepository(self.db).get_segments_by_lesson_id(lesson.id)
         transcript = [
             TranscriptSegmentOut(start=s.start_time, end=s.end_time, text=s.text)
             for s in segments

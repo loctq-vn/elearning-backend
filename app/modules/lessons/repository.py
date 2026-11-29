@@ -224,12 +224,12 @@ class LessonRepository:
         return (await self.db.execute(stmt)).scalar_one_or_none()
 
     async def get_lesson_transcript_segments(self, lesson_id: UUID) -> list[TranscriptSegment]:
-        """Fetch all transcript segments for a lesson ordered by start time."""
+        """Fetch all transcript segments for a lesson ordered by index and start time."""
         stmt = (
             select(TranscriptSegment)
             .join(Transcript, Transcript.id == TranscriptSegment.transcript_id)
             .where(Transcript.lesson_id == lesson_id)
-            .order_by(TranscriptSegment.start_time.asc())
+            .order_by(TranscriptSegment.segment_index.asc(), TranscriptSegment.start_time.asc())
         )
         return list((await self.db.execute(stmt)).scalars().all())
 

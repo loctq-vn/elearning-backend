@@ -384,15 +384,56 @@ class VideoRepository:
         step_record.updated_at = now
 
         video = await self.get_video_by_id(step_record.video_id)
+        # Keep COMPLETED videos playable while background re-indexing runs (Spec 11 §11.2)
         if video and video.overall_status not in (
             VideoOverallStatus.PROCESSING,
             VideoOverallStatus.FAILED,
+            VideoOverallStatus.COMPLETED,
         ):
             video.overall_status = VideoOverallStatus.PROCESSING
             video.updated_at = now
 
         await self.db.flush()
         return step_record
+
+    async def reset_index_step_for_reindex(self, video_id: UUID) -> PipelineStepRecord | None:
+        """Queue the INDEX pipeline step for re-indexing without disrupting video playback."""
+        now = datetime.now(timezone.utc)
+        steps = await self.get_pipeline_steps(video_id)
+        index_step = next((s for s in steps if s.step == PipelineStep.INDEX), None)
+        if index_step is not None:
+            index_step.status = StepStatus.PENDING
+            index_step.progress = 0.0
+            index_step.error_message = None
+            index_step.started_at = None
+            index_step.completed_at = None
+            index_step.attempt_count = 0
+            index_step.next_attempt_at = now
+            index_step.lease_expires_at = None
+            index_step.updated_at = now
+        else:
+            video = await self.get_video_by_id(video_id)
+            if video is None:
+                return None
+            index_step = PipelineStepRecord(
+                id=uuid4(),
+                video_id=video_id,
+                step=PipelineStep.INDEX,
+                status=StepStatus.PENDING,
+                progress=0.0,
+                error_message=None,
+                started_at=None,
+                completed_at=None,
+                attempt_count=0,
+                next_attempt_at=now,
+                lease_expires_at=None,
+                created_at=now,
+                updated_at=now,
+            )
+            self.db.add(index_step)
+
+        await self.db.flush()
+        return index_step
 
     async def renew_step_lease(
         self,

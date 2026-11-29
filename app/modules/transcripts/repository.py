@@ -18,6 +18,12 @@ class TranscriptRepository:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
+    async def get_by_id(self, transcript_id: UUID) -> Transcript | None:
+        """Fetch transcript record by primary key."""
+        stmt = select(Transcript).where(Transcript.id == transcript_id)
+        result = await self.db.execute(stmt)
+        return result.scalar_one_or_none()
+
     async def get_by_lesson_id(self, lesson_id: UUID) -> Transcript | None:
         """Fetch transcript record by unique lesson identifier."""
         stmt = select(Transcript).where(Transcript.lesson_id == lesson_id)
@@ -35,7 +41,18 @@ class TranscriptRepository:
         stmt = (
             select(TranscriptSegment)
             .where(TranscriptSegment.transcript_id == transcript_id)
-            .order_by(TranscriptSegment.segment_index.asc())
+            .order_by(TranscriptSegment.segment_index.asc(), TranscriptSegment.start_time.asc())
+        )
+        result = await self.db.execute(stmt)
+        return list(result.scalars().all())
+
+    async def get_segments_by_lesson_id(self, lesson_id: UUID) -> list[TranscriptSegment]:
+        """Fetch ordered subtitle segments for a lesson."""
+        stmt = (
+            select(TranscriptSegment)
+            .join(Transcript, Transcript.id == TranscriptSegment.transcript_id)
+            .where(Transcript.lesson_id == lesson_id)
+            .order_by(TranscriptSegment.segment_index.asc(), TranscriptSegment.start_time.asc())
         )
         result = await self.db.execute(stmt)
         return list(result.scalars().all())
@@ -97,6 +114,40 @@ class TranscriptRepository:
                 )
             )
 
+        if segment_records:
+            self.db.add_all(segment_records)
+
+        await self.db.flush()
+        return transcript
+
+    async def replace_segments_and_maybe_bump_version(
+        self,
+        *,
+        transcript: Transcript,
+        segments: list[tuple[float, float, str]],
+        bump_version: bool,
+    ) -> Transcript:
+        """Atomically replace transcript segments and increment version when text changes (Spec 09 §5.4, Spec 11 §5.3)."""
+        now = datetime.now(timezone.utc)
+        if bump_version:
+            transcript.version += 1
+        transcript.updated_at = now
+
+        del_stmt = delete(TranscriptSegment).where(TranscriptSegment.transcript_id == transcript.id)
+        await self.db.execute(del_stmt)
+
+        segment_records = [
+            TranscriptSegment(
+                id=uuid4(),
+                transcript_id=transcript.id,
+                segment_index=idx,
+                start_time=float(start),
+                end_time=float(end),
+                text=text.strip(),
+                created_at=now,
+            )
+            for idx, (start, end, text) in enumerate(segments)
+        ]
         if segment_records:
             self.db.add_all(segment_records)
 
