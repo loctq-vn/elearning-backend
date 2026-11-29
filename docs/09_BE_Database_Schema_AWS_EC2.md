@@ -441,6 +441,7 @@ Ràng buộc duy nhất theo cặp người dùng và bài giảng.
 | difficulty | difficulty | Không | medium | Độ khó. |
 | lesson_id | UUID | Có | NULL | Bài giảng tham chiếu, xóa đặt NULL. |
 | course_id | UUID | Có | NULL | Khóa học tham chiếu, xóa đặt NULL. |
+| theory_timestamp | DOUBLE PRECISION | Có | NULL | Mốc giây lý thuyết ôn tập trong bài giảng (không âm), ưu tiên khi Admin nhập thủ công `[Proposed]`. |
 | created_by | UUID | Có | NULL | Người tạo, tham chiếu users. |
 | created_at | TIMESTAMPTZ | Không | now() | Thời điểm tạo. |
 | updated_at | TIMESTAMPTZ | Không | now() | Thời điểm cập nhật. |
@@ -490,6 +491,7 @@ Ràng buộc: `CHECK (exam_type <> 'in_video_quiz' OR trigger_timestamp IS NOT N
 | order_index | INTEGER | Không | 0 | Thứ tự xuất hiện trong đề. |
 | points | INTEGER | Không | 1 | Điểm số của câu trong đề, CHECK points >= 0. |
 | trigger_timestamp | DOUBLE PRECISION | Có | NULL | Mốc giây xuất hiện riêng của từng câu ở quiz giữa video. |
+| theory_timestamp | DOUBLE PRECISION | Có | NULL | Mốc giây lý thuyết hiệu lực phục vụ nút "Xem lại lý thuyết" (`M-17`), được lưu sẵn từ giá trị thủ công hoặc semantic search trong `[0, trigger_timestamp)` `[Proposed]`. |
 
 Khóa chính là cặp (exam_id, question_id).
 
@@ -752,7 +754,7 @@ Tiến độ bắt đầu ở trạng thái chưa học khi học viên chưa m�
 
 Các ràng buộc quan trọng cần thực thi ở tầng cơ sở dữ liệu gồm khóa chính và khóa ngoại với hành vi xóa đã nêu (trong đó `courses.instructor_id` tham chiếu `instructors(id)` với hành vi `ON DELETE SET NULL`), ràng buộc duy nhất cho email, định danh đường dẫn danh mục, cặp video và bước pipeline, cặp transcript và số thứ tự đoạn, cặp bài giảng và số thứ tự chunk, cặp chunk và phiên bản nhúng, cặp người dùng và khóa học trong ghi danh, cặp người dùng và bài giảng trong tiến độ, mã đơn hàng, bộ đề thi học viên và số lần làm, cặp lần làm bài và câu hỏi, cùng bộ bài giảng phạm vi chương và phiên bản transcript trong tóm tắt `[Derived / Proposed]`.
 
-Các ràng buộc kiểm tra gồm họ tên người dùng từ 2 đến 100 ký tự, email tối đa 255 ký tự, mật khẩu đáp ứng chính sách độ mạnh ở tầng API, họ tên giảng viên từ 2 đến 100 ký tự, học vị giảng viên từ 2 đến 150 ký tự, giá khóa học không âm, điểm đạt từ 0 đến 100, thời điểm kết thúc đoạn transcript lớn hơn thời điểm bắt đầu, nội dung ghi chú từ 1 đến 2000 ký tự, mốc thời gian ghi chú không âm và số tiền đơn hàng dương.
+Các ràng buộc kiểm tra gồm họ tên người dùng từ 2 đến 100 ký tự, email tối đa 255 ký tự, mật khẩu đáp ứng chính sách độ mạnh ở tầng API, họ tên giảng viên từ 2 đến 100 ký tự, học vị giảng viên từ 2 đến 150 ký tự, giá khóa học không âm, điểm đạt từ 0 đến 100, thời điểm kết thúc đoạn transcript lớn hơn thời điểm bắt đầu, nội dung ghi chú từ 1 đến 2000 ký tự, mốc thời gian ghi chú không âm, mốc `theory_timestamp` không âm (và nhỏ hơn `trigger_timestamp` với `in_video_quiz`) và số tiền đơn hàng dương.
 
 ---
 

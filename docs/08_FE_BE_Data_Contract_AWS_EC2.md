@@ -1148,6 +1148,7 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | `content` | `string` | Nội dung câu hỏi |
 | `options` | `array[QuizOption]` | Phương án (2 phương án A/B cho `true_false`, 4 phương án A/B/C/D cho `single_choice`) |
 | `order` | `int` | Thứ tự hiển thị (1, 2, 3...) |
+| `theory_timestamp` | `float?` | Mốc giây lý thuyết liên quan trong video để phục vụ nút "Xem lại lý thuyết" (`M-17`), thỏa `0 <= theory_timestamp < trigger_timestamp`; `null` nếu chưa có dữ liệu (FE tự fallback về `max(đầu chương hiện tại, hiện tại - 20s)`) |
 
 **Object `QuizOption`:**
 
@@ -1180,6 +1181,7 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | `correct` | `boolean` | Đúng hay sai |
 | `correct_answer` | `string` | Đáp án đúng (`"A"`, `"B"`, `"C"`, `"D"`) |
 | `explanation` | `string?` | Giải thích (nullable) |
+| `theory_timestamp` | `float?` | Mốc giây lý thuyết liên quan (giây, nullable), đồng bộ với `QuizQuestion` phục vụ nút "Xem lại lý thuyết" (`M-17`) |
 
 ---
 
@@ -1295,6 +1297,7 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | `explanation` | `string` | ❌ | Giải thích, max 2000 ký tự (chỉ trả cho học viên sau khi nộp bài theo BR-13) |
 | `difficulty` | `string` | ✅ | `enum("easy", "medium", "hard")` |
 | `lesson_id` | `string (UUID)` | ❌ | FK bài giảng liên quan |
+| `theory_timestamp` | `float?` | ❌ | Mốc giây lý thuyết ôn tập thủ công trong bài giảng (giây, `>= 0`); nếu bỏ trống sẽ được BE tự động suy diễn khi gắn vào `in_video_quiz` (nếu có dữ liệu transcript/vector) |
 
 **6.5d — Mã lỗi:**
 
@@ -1324,6 +1327,11 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | `passing_score` | `int` | ✅ | Điểm đạt (0–100 %) |
 | `max_attempts` | `int` | ✅ | Số lần làm (0 = không giới hạn) |
 | `question_ids` | `array[string (UUID)]` | ✅ | Danh sách FK câu hỏi đã chọn |
+
+**Quy tắc xử lý `theory_timestamp` cho `in_video_quiz` (`M-17` — "Xem lại lý thuyết") `[Proposed]`:**
+1. **Ưu tiên 1 (Thủ công):** Nếu Admin có nhập `theory_timestamp` hợp lệ (`0 <= theory_timestamp < trigger_timestamp`) ở câu hỏi hoặc bộ đề, BE sử dụng đúng mốc đó.
+2. **Ưu tiên 2 (Tự động bằng Semantic Search):** Nếu Admin không nhập và bài giảng đã có `chunk_embeddings` / `transcript_segments`, **tại thời điểm Admin tạo/cập nhật câu hỏi hoặc bộ đề** (không gọi Embedding real-time lúc học viên gọi `GET /api/quizzes/{quiz_id}`), BE lấy `content + explanation` truy vấn `pgvector` trong phạm vi `[0, trigger_timestamp)` của bài giảng để tìm đoạn phụ đề liên quan nhất và lấy `max(0.0, start_time - 2.5)` (bảo đảm `0 <= theory_timestamp < trigger_timestamp`), rồi lưu sẵn vào DB.
+3. **Fallback:** Nếu chưa có dữ liệu transcript/vector hoặc không tìm được đoạn phù hợp dưới `trigger_timestamp`, BE trả `theory_timestamp = null` để FE tự fallback về `max(đầu chương hiện tại, hiện tại - 20s)`.
 
 ---
 
