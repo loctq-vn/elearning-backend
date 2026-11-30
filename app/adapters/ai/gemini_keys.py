@@ -32,6 +32,11 @@ class GeminiKeyPool:
         """Return True when at least one Gemini API key is configured."""
         return len(self._keys) > 0
 
+    @property
+    def keys(self) -> tuple[str, ...]:
+        """Return configured keys in deterministic order."""
+        return tuple(self._keys)
+
     def __len__(self) -> int:
         return len(self._keys)
 

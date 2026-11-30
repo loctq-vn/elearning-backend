@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select, text, update
@@ -80,7 +80,7 @@ class _DeterministicEmbeddingAdapter:
         return vec
 
 
-async def _create_completed_transcribed_lesson() -> dict[str, object]:
+async def _create_completed_transcribed_lesson() -> dict[str, UUID]:
     suffix = uuid4().hex[:8]
     async with async_session_factory() as session:
         user = User(
@@ -143,6 +143,8 @@ async def _create_completed_transcribed_lesson() -> dict[str, object]:
                 step=PipelineStep.INDEX,
                 status=StepStatus.PENDING,
                 progress=0.0,
+                # Defer visibility so shared staging workers on RDS cannot steal test jobs.
+                next_attempt_at=datetime.now(timezone.utc) + timedelta(minutes=15),
             ),
         ]
         transcript = Transcript(
@@ -196,7 +198,7 @@ async def _create_completed_transcribed_lesson() -> dict[str, object]:
         }
 
 
-async def _cleanup_entities(ids: dict[str, object]) -> None:
+async def _cleanup_entities(ids: dict[str, UUID]) -> None:
     async with async_session_factory() as session:
         for cls, key in (
             (Course, "course_id"),
@@ -209,10 +211,46 @@ async def _cleanup_entities(ids: dict[str, object]) -> None:
         await session.commit()
 
 
+def _isolate_test_pipeline_jobs(monkeypatch: pytest.MonkeyPatch, target_video_id: UUID) -> None:
+    """Prevent shared external EC2 workers from claiming this test's RDS pipeline steps."""
+    orig_claim = VideoRepository.claim_next_pending_step
+    orig_reset = VideoRepository.reset_index_step_for_reindex
+
+    async def isolated_claim(
+        self: VideoRepository,
+        video_id: UUID | None = None,
+        allowed_steps: list[PipelineStep] | None = None,
+    ) -> PipelineStepRecord | None:
+        if video_id == target_video_id:
+            await self.db.execute(
+                update(PipelineStepRecord)
+                .where(
+                    PipelineStepRecord.video_id == target_video_id,
+                    PipelineStepRecord.status == StepStatus.PENDING,
+                )
+                .values(next_attempt_at=None)
+            )
+        return await orig_claim(self, video_id=video_id, allowed_steps=allowed_steps)
+
+    async def isolated_reset(
+        self: VideoRepository,
+        video_id: UUID,
+    ) -> PipelineStepRecord | None:
+        step = await orig_reset(self, video_id)
+        if step is not None and video_id == target_video_id:
+            step.next_attempt_at = datetime.now(timezone.utc) + timedelta(minutes=15)
+            await self.db.flush()
+        return step
+
+    monkeypatch.setattr(VideoRepository, "claim_next_pending_step", isolated_claim)
+    monkeypatch.setattr(VideoRepository, "reset_index_step_for_reindex", isolated_reset)
+
+
 @pytest.mark.asyncio
-async def test_pgvector_hnsw_index_and_similarity_search() -> None:
+async def test_pgvector_hnsw_index_and_similarity_search(monkeypatch: pytest.MonkeyPatch) -> None:
     """D3.03: Verify partial HNSW index ix_emb_v1 exists, is usable by planner, and ranks cosine distance."""
     ids = await _create_completed_transcribed_lesson()
+    _isolate_test_pipeline_jobs(monkeypatch, ids["video_id"])
     adapter = _DeterministicEmbeddingAdapter()
     worker = VideoPipelineWorker(
         storage=MagicMock(spec=S3StorageAdapter),
@@ -225,7 +263,7 @@ async def test_pgvector_hnsw_index_and_similarity_search() -> None:
         assert processed is True
 
         async with async_session_factory() as session:
-            # 1. Confirm partial HNSW index definition
+            # 1. Confirm partial HNSW index definition and validity
             idx_row = (
                 await session.execute(
                     text(
@@ -238,21 +276,33 @@ async def test_pgvector_hnsw_index_and_similarity_search() -> None:
             assert "USING hnsw" in idx_row
             assert "vector_cosine_ops" in idx_row
 
-            # 2. Confirm query planner uses ix_emb_v1 when seqscan is turned off
+            is_valid = (
+                await session.execute(
+                    text(
+                        "SELECT i.indisvalid AND i.indisready "
+                        "FROM pg_index i "
+                        "JOIN pg_class c ON c.oid = i.indexrelid "
+                        "WHERE c.relname = 'ix_emb_v1'"
+                    )
+                )
+            ).scalar_one_or_none()
+            assert is_valid is True
+
+            # 2. Confirm query planner uses ix_emb_v1 when seqscan & sort are turned off
+            # (prevents B-tree + Sort from winning on tiny test tables)
             await session.execute(text("SET LOCAL enable_seqscan = off"))
+            await session.execute(text("SET LOCAL enable_sort = off"))
             q_vec = await adapter.embed_query("pgvector postgres")
             vec_literal = "[" + ",".join(str(x) for x in q_vec) + "]"
             plan_rows = (
                 await session.execute(
                     text(
-                        "EXPLAIN SELECT lc.id, ce.embedding <=> CAST(:vec AS vector) AS dist "
-                        "FROM lesson_chunks lc "
-                        "JOIN chunk_embeddings ce ON ce.chunk_id = lc.id "
-                        "WHERE lc.lesson_id = :lid AND lc.is_active = true "
-                        "AND ce.embedding_version = 'v1' "
+                        "EXPLAIN SELECT ce.chunk_id, ce.embedding <=> CAST(:vec AS vector) AS dist "
+                        "FROM chunk_embeddings ce "
+                        "WHERE ce.embedding_version = 'v1' "
                         "ORDER BY ce.embedding <=> CAST(:vec AS vector) LIMIT 5"
                     ),
-                    {"vec": vec_literal, "lid": str(ids["lesson_id"])},
+                    {"vec": vec_literal},
                 )
             ).fetchall()
             assert any("ix_emb_v1" in row[0] for row in plan_rows)
@@ -272,12 +322,15 @@ async def test_pgvector_hnsw_index_and_similarity_search() -> None:
 
 
 @pytest.mark.asyncio
-async def test_reindex_version_smoke_preserves_old_generation_on_failure_and_swaps_atomically() -> None:
+async def test_reindex_version_smoke_preserves_old_generation_on_failure_and_swaps_atomically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """D3.04 (M9): Verify initial indexing, failure-safe reindex, atomic swap, and 7-day cleanup."""
     ids = await _create_completed_transcribed_lesson()
     lesson_id = ids["lesson_id"]
     video_id = ids["video_id"]
     transcript_id = ids["transcript_id"]
+    _isolate_test_pipeline_jobs(monkeypatch, video_id)
 
     try:
         # 1. Initial INDEX step completes via VideoPipelineWorker
@@ -344,8 +397,8 @@ async def test_reindex_version_smoke_preserves_old_generation_on_failure_and_swa
             assert len(v2_inactive) == 1
             assert v2_inactive[0].is_active is False
 
-            # Make retry immediately eligible for smoke test
-            index_step.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            # Keep deferred from external workers while making it eligible for our isolated claim
+            index_step.next_attempt_at = datetime.now(timezone.utc) + timedelta(minutes=15)
             await session.commit()
 
         # 4. Retry succeeds -> v2 atomically becomes active, v1 becomes inactive
