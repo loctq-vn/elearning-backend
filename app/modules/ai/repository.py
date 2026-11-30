@@ -25,6 +25,8 @@ from app.db.models.schema import (
     Lesson,
     LessonChunk,
     SystemSetting,
+    Transcript,
+    TranscriptSegment,
     Video,
     VideoOverallStatus,
 )
@@ -671,5 +673,80 @@ class AIRepository:
             created_at=created_at or datetime.now(timezone.utc),
         )
         self.db.add(record)
+        await self.db.flush()
+        return record
+
+    async def list_chat_history_logs(
+        self,
+        *,
+        user_id: UUID,
+        lesson_id: UUID,
+        offset: int = 0,
+        limit: int = 25,
+    ) -> tuple[list[AIQALog], int]:
+        """Fetch paginated completed Q&A logs for one user and lesson in chronological order."""
+        filters = (
+            AIQALog.user_id == user_id,
+            AIQALog.lesson_id == lesson_id,
+            AIQALog.answer.is_not(None),
+        )
+        total_stmt = select(func.count(AIQALog.id)).where(*filters)
+        total = int((await self.db.execute(total_stmt)).scalar_one() or 0)
+        if total == 0 or limit <= 0:
+            return [], total
+
+        rows_stmt = (
+            select(AIQALog)
+            .where(*filters)
+            .order_by(AIQALog.created_at.asc(), AIQALog.id.asc())
+            .offset(max(0, offset))
+            .limit(limit)
+        )
+        rows = list((await self.db.execute(rows_stmt)).scalars().all())
+        return rows, total
+
+    async def get_lesson_suggestion_texts(
+        self,
+        *,
+        lesson_id: UUID,
+        limit: int = 4,
+    ) -> list[str]:
+        """Load representative active chunk texts (or transcript segments) for question chips."""
+        chunk_stmt = (
+            select(LessonChunk.text)
+            .where(LessonChunk.lesson_id == lesson_id, LessonChunk.is_active.is_(True))
+            .order_by(LessonChunk.chunk_index.asc())
+            .limit(max(1, limit))
+        )
+        chunk_texts = [t for t in (await self.db.execute(chunk_stmt)).scalars().all() if t.strip()]
+        if chunk_texts:
+            return chunk_texts
+
+        segment_stmt = (
+            select(TranscriptSegment.text)
+            .join(Transcript, Transcript.id == TranscriptSegment.transcript_id)
+            .where(Transcript.lesson_id == lesson_id)
+            .order_by(TranscriptSegment.segment_index.asc())
+            .limit(max(1, limit * 3))
+        )
+        return [t for t in (await self.db.execute(segment_stmt)).scalars().all() if t.strip()]
+
+    async def update_qa_feedback(
+        self,
+        *,
+        message_id: UUID,
+        user_id: UUID,
+        feedback: AIFeedback,
+    ) -> AIQALog | None:
+        """Update feedback on an owned completed AI message, or return ``None`` if absent."""
+        stmt = select(AIQALog).where(
+            AIQALog.id == message_id,
+            AIQALog.user_id == user_id,
+            AIQALog.answer.is_not(None),
+        )
+        record = (await self.db.execute(stmt)).scalar_one_or_none()
+        if record is None:
+            return None
+        record.feedback = feedback
         await self.db.flush()
         return record

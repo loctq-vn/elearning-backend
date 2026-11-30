@@ -1,7 +1,9 @@
-"""AI request, response, and retrieval schemas (Spec 08 §4.1, Spec 11 §8, §10.1)."""
+"""AI request, response, and retrieval schemas (Spec 08 §4.1–4.4, Spec 11 §8, §10.1)."""
 
 from __future__ import annotations
 
+from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -45,3 +47,44 @@ class AskAIResponse(BaseModel):
     questions_remaining: int = Field(ge=0)
     daily_limit: int = Field(ge=1)
     is_out_of_scope: bool
+
+
+class ChatMessageOut(BaseModel):
+    """Single message item in lesson AI chat history (Spec 08 §4.2)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    role: Literal["user", "ai"]
+    content: str
+    sources: list[AISourceOut] | None = None
+    created_at: datetime
+
+
+class ChatHistoryResponse(BaseModel):
+    """Paginated lesson AI chat history ordered chronologically (Spec 08 §4.2)."""
+
+    data: list[ChatMessageOut]
+    total: int = Field(ge=0)
+
+
+class SuggestedQuestionsResponse(BaseModel):
+    """Suggested question chips for a lesson (Spec 08 §4.3)."""
+
+    data: list[str]
+
+
+class AIFeedbackRequest(BaseModel):
+    """Thumbs-up/down feedback payload for an AI answer (Spec 08 §4.4)."""
+
+    feedback: Literal["up", "down"] = Field(
+        description="Đánh giá chất lượng câu trả lời AI ('up' hoặc 'down')"
+    )
+
+
+class AIFeedbackResponse(BaseModel):
+    """Confirmation payload returned after recording AI answer feedback (Spec 08 §4.4)."""
+
+    message_id: UUID
+    feedback: Literal["up", "down"]
+    message: str = "Cảm ơn phản hồi của bạn."

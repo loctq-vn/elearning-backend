@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from uuid import UUID
+from uuid import UUID, uuid5
 
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.adapters.ai.embeddings import (
@@ -30,7 +32,7 @@ from app.adapters.ai.prompts import (
     parse_rag_answer,
 )
 from app.core.errors import AppError
-from app.db.models.schema import UserRole, VideoOverallStatus
+from app.db.models.schema import AIFeedback, AIQALog, UserRole, VideoOverallStatus
 from app.db.session import async_session_factory
 from app.modules.ai.chunker import chunk_transcript_segments
 from app.modules.ai.repository import (
@@ -40,7 +42,16 @@ from app.modules.ai.repository import (
     VectorSearchMatch,
     local_day_bounds_utc,
 )
-from app.modules.ai.schemas import AISourceOut, AskAIRequest, AskAIResponse
+from app.modules.ai.schemas import (
+    AIFeedbackRequest,
+    AIFeedbackResponse,
+    AISourceOut,
+    AskAIRequest,
+    AskAIResponse,
+    ChatHistoryResponse,
+    ChatMessageOut,
+    SuggestedQuestionsResponse,
+)
 from app.modules.transcripts.repository import TranscriptRepository
 
 logger = logging.getLogger(__name__)
@@ -438,11 +449,12 @@ def _validate_question_text(question: str) -> str:
     return cleaned
 
 
-def _validate_lesson_access(
+def _validate_lesson_enrollment_access(
     ctx: LessonQAContext | None,
     *,
     user_role: UserRole,
 ) -> LessonQAContext:
+    """Verify lesson exists and the caller is enrolled, allowed trial, or admin."""
     if ctx is None:
         raise AppError(
             status_code=404,
@@ -456,13 +468,101 @@ def _validate_lesson_access(
             code="NOT_ENROLLED",
             message="Vui lòng mua khóa học để sử dụng trợ giảng AI.",
         )
-    if ctx.video_overall_status != VideoOverallStatus.COMPLETED:
+    return ctx
+
+
+def _validate_lesson_access(
+    ctx: LessonQAContext | None,
+    *,
+    user_role: UserRole,
+) -> LessonQAContext:
+    """Verify enrollment/trial access and that the lesson video finished processing."""
+    verified = _validate_lesson_enrollment_access(ctx, user_role=user_role)
+    if verified.video_overall_status != VideoOverallStatus.COMPLETED:
         raise AppError(
             status_code=422,
             code="VIDEO_NOT_READY",
             message="Video bài giảng chưa xử lý xong, vui lòng thử lại sau.",
         )
-    return ctx
+    return verified
+
+
+_LESSON_PREFIX_RE = re.compile(
+    r"^\s*(?:bài(?:\s+học)?|lesson|chương|module|phần)\s*\d+\s*[:.\-–]\s*",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_lesson_topic(lesson_title: str) -> str:
+    cleaned = _LESSON_PREFIX_RE.sub("", lesson_title).strip()
+    return cleaned or lesson_title.strip()
+
+
+def _extract_snippet_focus(snippet_texts: Sequence[str]) -> str | None:
+    """Pull a short phrase from early transcript chunks to personalize one suggested question."""
+    for raw in snippet_texts:
+        normalized = " ".join(raw.split())
+        if not normalized:
+            continue
+        first_sentence = re.split(r"[.!?]\s+", normalized, maxsplit=1)[0].strip(" ,.;:-")
+        if 12 <= len(first_sentence) <= 80:
+            return first_sentence
+    return None
+
+
+def _build_suggested_questions(lesson_title: str, snippet_texts: Sequence[str]) -> list[str]:
+    """Generate 4 concise, lesson-scoped starter questions for the AI Tutor chat UI."""
+    topic = _extract_lesson_topic(lesson_title)
+    focus = _extract_snippet_focus(snippet_texts)
+    suggestions = [
+        f"Tóm tắt các ý chính của bài \"{topic}\" là gì?",
+        f"Khái niệm quan trọng nhất trong bài \"{topic}\" được giải thích như thế nào?",
+        (
+            f"Trong bài có nhắc tới \"{focus}\", phần này hoạt động ra sao?"
+            if focus
+            else f"Có ví dụ minh họa nào giúp hiểu rõ hơn về {topic} trong bài giảng?"
+        ),
+        f"Những lỗi thường gặp hoặc điểm cần lưu ý khi áp dụng {topic} là gì?",
+    ]
+    return suggestions[:4]
+
+
+def _parse_stored_sources(raw_sources: object) -> list[AISourceOut]:
+    if not isinstance(raw_sources, list):
+        return []
+    parsed: list[AISourceOut] = []
+    for item in raw_sources:
+        if not isinstance(item, dict):
+            continue
+        try:
+            parsed.append(AISourceOut.model_validate(item))
+        except ValidationError:
+            continue
+    return parsed
+
+
+def _expand_qa_log_messages(log: AIQALog) -> list[ChatMessageOut]:
+    """Convert one completed ``AIQALog`` row into user + ai ``ChatMessageOut`` pair."""
+    messages = [
+        ChatMessageOut(
+            id=uuid5(log.id, "user"),
+            role="user",
+            content=log.question,
+            sources=None,
+            created_at=log.created_at,
+        )
+    ]
+    if log.answer is not None:
+        messages.append(
+            ChatMessageOut(
+                id=log.id,
+                role="ai",
+                content=log.answer,
+                sources=_parse_stored_sources(log.sources),
+                created_at=log.created_at,
+            )
+        )
+    return messages
 
 
 def _raise_quota_exceeded(*, daily_limit: int, reset_at: datetime) -> None:
@@ -709,3 +809,94 @@ class AIQAService:
                 await session.commit()
         except Exception as exc:
             logger.warning("Failed to record failed AIQALog: %s", exc)
+
+    async def get_chat_history(
+        self,
+        *,
+        user_id: UUID,
+        user_role: UserRole = UserRole.STUDENT,
+        lesson_id: UUID,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> ChatHistoryResponse:
+        """Return paginated user/AI chat messages for ``lesson_id`` sorted oldest-first."""
+        safe_page = max(1, page)
+        safe_page_size = max(1, page_size)
+        msg_start = (safe_page - 1) * safe_page_size
+        msg_end = msg_start + safe_page_size
+        log_offset = msg_start // 2
+        log_limit = ((msg_end - 1) // 2) - log_offset + 1
+
+        async with self.session_factory() as session:
+            ai_repo = AIRepository(session)
+            _validate_lesson_enrollment_access(
+                await ai_repo.get_lesson_qa_context(lesson_id=lesson_id, user_id=user_id),
+                user_role=user_role,
+            )
+            logs, total_logs = await ai_repo.list_chat_history_logs(
+                user_id=user_id,
+                lesson_id=lesson_id,
+                offset=log_offset,
+                limit=log_limit,
+            )
+
+        total_messages = total_logs * 2
+        if msg_start >= total_messages or not logs:
+            return ChatHistoryResponse(data=[], total=total_messages)
+
+        expanded: list[ChatMessageOut] = []
+        for log in logs:
+            expanded.extend(_expand_qa_log_messages(log))
+
+        slice_offset = msg_start % 2
+        paged_messages = expanded[slice_offset : slice_offset + safe_page_size]
+        return ChatHistoryResponse(data=paged_messages, total=total_messages)
+
+    async def get_suggested_questions(
+        self,
+        *,
+        user_id: UUID,
+        user_role: UserRole = UserRole.STUDENT,
+        lesson_id: UUID,
+    ) -> SuggestedQuestionsResponse:
+        """Return 3–4 contextual starter questions for one lesson (Spec 08 §4.3)."""
+        async with self.session_factory() as session:
+            ai_repo = AIRepository(session)
+            lesson_ctx = _validate_lesson_enrollment_access(
+                await ai_repo.get_lesson_qa_context(lesson_id=lesson_id, user_id=user_id),
+                user_role=user_role,
+            )
+            snippet_texts = await ai_repo.get_lesson_suggestion_texts(lesson_id=lesson_id, limit=4)
+
+        suggestions = _build_suggested_questions(lesson_ctx.lesson_title, snippet_texts)
+        return SuggestedQuestionsResponse(data=suggestions)
+
+    async def submit_feedback(
+        self,
+        *,
+        user_id: UUID,
+        message_id: UUID,
+        payload: AIFeedbackRequest,
+    ) -> AIFeedbackResponse:
+        """Record thumbs-up/down feedback on an owned AI Q&A message (Spec 08 §4.4)."""
+        feedback_enum = AIFeedback(payload.feedback)
+        async with self.session_factory() as session:
+            ai_repo = AIRepository(session)
+            updated = await ai_repo.update_qa_feedback(
+                message_id=message_id,
+                user_id=user_id,
+                feedback=feedback_enum,
+            )
+            if updated is None:
+                raise AppError(
+                    status_code=404,
+                    code="NOT_FOUND",
+                    message="Không tìm thấy tin nhắn AI.",
+                )
+            await session.commit()
+
+        return AIFeedbackResponse(
+            message_id=updated.id,
+            feedback=payload.feedback,
+            message="Cảm ơn phản hồi của bạn.",
+        )
