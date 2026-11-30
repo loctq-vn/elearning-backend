@@ -2130,7 +2130,7 @@ BE trả về (Response 200):
 | Khóa (Key) | Kiểu | Giá trị mặc định | Diễn giải nghiệp vụ |
 |---|---|---|---|
 | `embedding_active_version` | `string` | `"v1"` | Phiên bản model nhúng đang phục vụ |
-| `embedding_dim` | `int` | `1536` | Số chiều véc-tơ (OpenAI text-embedding-3-small) |
+| `embedding_dim` | `int` | `1536` | Số chiều véc-tơ (Gemini `gemini-embedding-2`, `outputDimensionality=1536`) |
 | `retrieval_top_k` | `int` | `5` | Số chunk ứng viên trích xuất tối đa cho RAG |
 | `retrieval_similarity_threshold` | `float` | `0.72` | Ngưỡng tương đồng cosine tối thiểu để trả lời |
 | `retrieval_time_window_seconds` | `int` | `120` | Cửa sổ thời gian ưu tiên ngữ cảnh video (± giây) |
@@ -2144,8 +2144,8 @@ BE trả về (Response 200):
 | `upload_max_total_bytes` | `int` | `5368709120` | Kích thước tối đa tệp video nguyên vẹn (5GB) |
 | `order_ttl_seconds` | `int` | `900` | Thời hạn thanh toán đơn hàng (15 phút) |
 | `storage_public_base_url` | `string` | *(theo môi trường)* | Base URL dùng để phân phối tài nguyên qua Amazon CloudFront |
-| `llm_primary_model` | `string` | `"gpt-4o-mini"` | Mô hình ngôn ngữ chính |
-| `llm_fallback_model` | `string` | `"gemini-1.5-flash"` | Mô hình ngôn ngữ dự phòng khi lỗi |
+| `llm_primary_model` | `string` | `"gemini-3.5-flash-lite"` | Mô hình ngôn ngữ chính |
+| `llm_fallback_model` | `string` | `"gemini-3.5-flash"` | Mô hình ngôn ngữ dự phòng khi lỗi |
 
 ---
 

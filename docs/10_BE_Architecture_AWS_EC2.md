@@ -49,8 +49,8 @@ Cloud stack của dự án đã được chốt thống nhất trên toàn bộ 
 | Xử lý nền | Worker chạy trên EC2 (pipeline video/AI) |
 | Chuyển mã video | FFmpeg + ffprobe (tự mã hóa HLS) |
 | Nhận dạng giọng nói | Whisper |
-| Mô hình nhúng | OpenAI text-embedding-3-small (1536 chiều, phiên bản v1) |
-| Mô hình ngôn ngữ | GPT-4o-mini (chính), Gemini Flash (dự phòng) |
+| Mô hình nhúng | Gemini `gemini-embedding-2` (1536 chiều qua `outputDimensionality=1536`, phiên bản v1) |
+| Mô hình ngôn ngữ | `gemini-3.5-flash-lite` (chính), `gemini-3.5-flash` (dự phòng) |
 | Thanh toán | PayOS (VietQR, webhook HMAC) |
 
 Pipeline xử lý chính được mô tả thống nhất theo luồng:
@@ -81,7 +81,7 @@ FFmpeg tự triển khai chịu trách nhiệm chuyển mã video sang HLS đa �
 
 ### 3.4 Trí tuệ nhân tạo
 
-Phiên âm sử dụng Whisper với ngôn ngữ tiếng Việt `[Confirmed]`. Tạo véc-tơ nhúng sử dụng mô hình OpenAI text-embedding-3-small phiên bản v1 với 1536 chiều và độ đo cosine `[Derived / Proposed]`. Mô hình ngôn ngữ chính là GPT-4o-mini, mô hình dự phòng là Gemini Flash `[Confirmed]`. Thời gian chờ gọi mô hình là 30 giây `[Derived / Proposed]`.
+Phiên âm sử dụng Whisper với ngôn ngữ tiếng Việt `[Confirmed]`. Tạo véc-tơ nhúng sử dụng mô hình Gemini `gemini-embedding-2` phiên bản v1 với 1536 chiều (`outputDimensionality=1536`) và độ đo cosine `[Derived / Proposed]`. Mô hình ngôn ngữ chính là `gemini-3.5-flash-lite`, mô hình dự phòng là `gemini-3.5-flash` `[Confirmed]`. Thời gian chờ gọi mô hình là 30 giây `[Derived / Proposed]`. Hỗ trợ pool nhiều Gemini API key có cooldown và failover tự động khi gặp HTTP 429/503 tại tầng AI Adapter.
 
 ### 3.5 Thanh toán, công việc nền, xác thực và quan sát
 
@@ -323,7 +323,7 @@ Mọi thao tác với lưu trữ đối tượng đi qua một interface bộ đ
 
 Backend giao tiếp với nhà cung cấp AI qua bộ điều hợp với thời gian chờ 30 giây, mẫu nhắc được quản lý phiên bản và tóm tắt được lưu bộ nhớ đệm theo phiên bản transcript `[Derived / Proposed]`. Giá trị tham số truy xuất (Top-K, ngưỡng, tăng trọng thời gian) và hạn mức hỏi đáp/tóm tắt lấy từ bảng `system_settings` tại mục 5.5 và được tổng hợp lại tại mục 13 của tài liệu `09`; giới hạn dung lượng tải lên lấy từ hợp đồng `08`. Tài liệu này không định nghĩa lại các giá trị đó.
 
-Bộ điều hợp AI được tổ chức thành interface AI Adapter duy nhất gồm ba trình bọc: phiên âm (Whisper), nhúng (OpenAI text-embedding-3-small, 1536 chiều, phiên bản v1) và mô hình ngôn ngữ (GPT-4o-mini chính, Gemini Flash dự phòng theo chính sách thử mô hình chính 1 lần rồi fallback đúng 1 lần, tổng thời gian không vượt quá 60 giây). Tầng dịch vụ và worker chỉ gọi interface, không gọi SDK của nhà cung cấp trực tiếp, nên việc thay đổi nhà cung cấp AI về sau không sửa business logic `[Confirmed — Chốt nội bộ]`.
+Bộ điều hợp AI được tổ chức thành interface AI Adapter duy nhất gồm ba trình bọc: phiên âm (Whisper), nhúng (Gemini `gemini-embedding-2`, 1536 chiều, phiên bản v1, phân biệt `RETRIEVAL_DOCUMENT`/`RETRIEVAL_QUERY`) và mô hình ngôn ngữ (`gemini-3.5-flash-lite` chính, `gemini-3.5-flash` dự phòng theo chính sách thử mô hình chính 1 lần rồi fallback đúng 1 lần, tổng thời gian không vượt quá 60 giây, kèm xoay vòng/failover đa API key khi đụng giới hạn tần suất). Tầng dịch vụ và worker chỉ gọi interface, không gọi SDK của nhà cung cấp trực tiếp, nên việc thay đổi nhà cung cấp AI về sau không sửa business logic `[Confirmed — Chốt nội bộ]`.
 
 Tích hợp PayOS gồm tạo đơn hàng, trả mã QR, nhận webhook và kích hoạt ghi danh. Endpoint webhook `POST /api/webhooks/payos` xác thực bằng chữ ký HMAC (không dùng JWT) và bắt buộc đảm bảo hai tính chất: **idempotency** — sự kiện trùng lặp cho cùng một mã đơn hàng chỉ cập nhật một lần, gọi lại trả 200 không đổi dữ liệu; và **nguyên tử** — ghi nhận trạng thái `paid` và tạo ghi danh trong cùng một giao dịch database, không tách rời `[Dự kiến — Chưa cam kết chính thức]`. Đơn chỉ được chuyển `paid` khi đang `pending` và chưa quá thời điểm hết hạn.
 

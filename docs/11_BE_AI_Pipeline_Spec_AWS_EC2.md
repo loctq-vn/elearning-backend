@@ -187,7 +187,7 @@ Cấu hình chunk phiên bản c1 sử dụng kích thước 500 tokens với đ
 
 ### 7.1 Tạo véc-tơ nhúng
 
-Mỗi chunk được gửi qua mô hình nhúng để tạo một véc-tơ số học `[Derived / Proposed]`. Phiên bản v1 sử dụng mô hình OpenAI text-embedding-3-small với 1536 chiều. Kết quả gồm véc-tơ, tên mô hình, phiên bản và số chiều được lưu vào bảng véc-tơ nhúng tách riêng. Việc tách bảng cho phép một chunk tồn tại song song nhiều véc-tơ thuộc các thế hệ mô hình khác nhau trong giai đoạn chuyển đổi.
+Mỗi chunk được gửi qua mô hình nhúng để tạo một véc-tơ số học `[Derived / Proposed]`. Phiên bản v1 sử dụng mô hình Gemini `gemini-embedding-2` (giới hạn đầu vào 8192 tokens) với `outputDimensionality = 1536`, chuẩn hóa đơn vị L2 và tách biệt `taskType = RETRIEVAL_DOCUMENT` khi lập chỉ mục với `RETRIEVAL_QUERY` khi truy vấn. Kết quả gồm véc-tơ, tên mô hình, phiên bản và số chiều được lưu vào bảng véc-tơ nhúng tách riêng. Việc tách bảng cho phép một chunk tồn tại song song nhiều véc-tơ thuộc các thế hệ mô hình khác nhau trong giai đoạn chuyển đổi.
 
 ### 7.2 Lập chỉ mục véc-tơ
 
@@ -257,7 +257,7 @@ sequenceDiagram
 
 ### 9.2 Cơ chế kiểm soát phạm vi và mô hình ngôn ngữ
 
-Mẫu nhắc yêu cầu mô hình chỉ sử dụng ngữ cảnh được cung cấp, luôn kèm nguồn trích dẫn và từ chối khi câu hỏi ngoài phạm vi `[Confirmed]`. Mô hình chính là GPT-4o-mini, mô hình dự phòng là Gemini Flash (gemini-1.5-flash) `[Confirmed]`. Thời gian chờ mỗi lần gọi là 30 giây `[Derived / Proposed]`. Chính sách gọi: thử tối đa 1 lần với mô hình chính; khi hết thời gian chờ hoặc lỗi quá tải (HTTP 429, 503) thì gọi mô hình dự phòng đúng một lần; cả hai đều thất bại thì trả về lỗi 502/504 và cho phép máy khách thử lại, tổng thời gian chờ tối đa của một yêu cầu hỏi đáp do đó không vượt quá 60 giây. Mọi câu hỏi và trả lời đều được lưu vào nhật ký để phục vụ thống kê và phản hồi.
+Mẫu nhắc yêu cầu mô hình chỉ sử dụng ngữ cảnh được cung cấp, luôn kèm nguồn trích dẫn và từ chối khi câu hỏi ngoài phạm vi `[Confirmed]`. Mô hình chính là `gemini-3.5-flash-lite`, mô hình dự phòng là `gemini-3.5-flash` `[Confirmed]`. Thời gian chờ mỗi lần gọi là 30 giây `[Derived / Proposed]`. Chính sách gọi: thử tối đa 1 lần với mô hình chính (có failover giữa các Gemini API key khả dụng khi gặp 429); khi hết thời gian chờ hoặc lỗi quá tải (HTTP 429, 503) trên mọi key thì gọi mô hình dự phòng đúng một lần; cả hai đều thất bại thì trả về lỗi 502/504 và cho phép máy khách thử lại, tổng thời gian chờ tối đa của một yêu cầu hỏi đáp do đó không vượt quá 60 giây. Mọi câu hỏi và trả lời đều được lưu vào nhật ký để phục vụ thống kê và phản hồi.
 
 ---
 

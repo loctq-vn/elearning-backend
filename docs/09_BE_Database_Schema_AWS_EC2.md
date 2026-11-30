@@ -623,8 +623,8 @@ Danh sách khóa đã chốt (tên khóa là nguồn duy nhất, dùng thống n
 | `upload_max_total_bytes` | Giới hạn toàn bộ video | `5368709120` |
 | `order_ttl_seconds` | Thời hạn đơn hàng | `900` |
 | `storage_public_base_url` | Base URL dùng để phân phối tài nguyên qua Amazon CloudFront | *(theo môi trường)* |
-| `llm_primary_model` | Mô hình ngôn ngữ chính | `gpt-4o-mini` |
-| `llm_fallback_model` | Mô hình ngôn ngữ dự phòng | `gemini-1.5-flash` |
+| `llm_primary_model` | Mô hình ngôn ngữ chính | `gemini-3.5-flash-lite` |
+| `llm_fallback_model` | Mô hình ngôn ngữ dự phòng | `gemini-3.5-flash` |
 
 `[Derived]` — tên khóa được chuẩn hoá trong lần cập nhật này, cần nhóm rà lại trước khi seed.
 

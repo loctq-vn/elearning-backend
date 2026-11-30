@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
+from app.adapters.ai.embeddings import EmbeddingProvider
 from app.adapters.ai.whisper import WhisperAdapter
 from app.adapters.ffmpeg import FFmpegAdapter
 from app.adapters.storage import (
@@ -29,6 +30,7 @@ from app.db.models.schema import (
 from app.db.session import async_session_factory
 from app.modules.transcripts.repository import TranscriptRepository
 from app.modules.videos.repository import VideoRepository
+from app.workers.reindex import ReindexWorker
 
 logger = logging.getLogger("worker.video_pipeline")
 
@@ -37,6 +39,7 @@ BACKOFF_INTERVALS = [30, 120, 600]
 MAX_ATTEMPTS = 3
 POLL_INTERVAL_SECONDS = 5.0
 SWEEP_INTERVAL_SECONDS = 60.0
+RETENTION_CLEANUP_INTERVAL_SECONDS = 3600.0
 
 
 class VideoPipelineWorker:
@@ -48,11 +51,16 @@ class VideoPipelineWorker:
         storage: S3StorageAdapter | None = None,
         ffmpeg: FFmpegAdapter | None = None,
         whisper: WhisperAdapter | None = None,
+        embedding_adapter: EmbeddingProvider | None = None,
+        reindex_worker: ReindexWorker | None = None,
     ) -> None:
         self.config = config
         self.storage = storage or S3StorageAdapter(config)
         self.ffmpeg = ffmpeg or FFmpegAdapter()
         self.whisper = whisper or WhisperAdapter(config)
+        self.reindex_worker = reindex_worker or ReindexWorker(
+            embedding_adapter=embedding_adapter,
+        )
         base_tmp = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
         self.work_dir = base_tmp / "elearning_worker"
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -69,6 +77,7 @@ class VideoPipelineWorker:
             "Video pipeline worker started. Polling every %s seconds.", POLL_INTERVAL_SECONDS
         )
         last_sweep = 0.0
+        last_retention_cleanup = 0.0
 
         while not self._stop_event.is_set():
             loop_now = asyncio.get_running_loop().time()
@@ -80,6 +89,14 @@ class VideoPipelineWorker:
                 except Exception as exc:
                     logger.error("Error during orphan sweep: %s", exc)
                 last_sweep = loop_now
+
+            # 1b. Periodically clean up deactivated chunks/vectors past 7-day retention
+            if loop_now - last_retention_cleanup >= RETENTION_CLEANUP_INTERVAL_SECONDS:
+                try:
+                    await self.reindex_worker.cleanup_expired_chunks()
+                except Exception as exc:
+                    logger.error("Error during expired chunk cleanup: %s", exc)
+                last_retention_cleanup = loop_now
 
             # 2. Claim and process next available job
             job_processed = False
@@ -111,13 +128,18 @@ class VideoPipelineWorker:
         claimed_job_id: UUID | None = None
         step_type: PipelineStep | None = None
 
-        # 1. Atomic claim via FOR UPDATE SKIP LOCKED (Handles transcoding and transcription)
+        # 1. Atomic claim via FOR UPDATE SKIP LOCKED (prioritize TRANSCODE/TRANSCRIBE before INDEX)
         async with async_session_factory() as session:
             repo = VideoRepository(session)
             step_record = await repo.claim_next_pending_step(
                 video_id=video_id,
                 allowed_steps=[PipelineStep.TRANSCODE, PipelineStep.TRANSCRIBE],
             )
+            if not step_record:
+                step_record = await repo.claim_next_pending_step(
+                    video_id=video_id,
+                    allowed_steps=[PipelineStep.INDEX],
+                )
             if not step_record:
                 return False
 
@@ -159,6 +181,16 @@ class VideoPipelineWorker:
                     repo = VideoRepository(session)
                     await repo.mark_step_success(claimed_job_id)
                     await repo.unlock_next_pipeline_step(video_id, PipelineStep.TRANSCRIBE)
+                    await self._check_video_completion(repo, video_id)
+                    await session.commit()
+                logger.info(
+                    "Successfully completed job %s (step=%s)", claimed_job_id, step_type.value
+                )
+            elif step_type == PipelineStep.INDEX:
+                await self.reindex_worker.process_claimed_step(video_id)
+                async with async_session_factory() as session:
+                    repo = VideoRepository(session)
+                    await repo.mark_step_success(claimed_job_id)
                     await self._check_video_completion(repo, video_id)
                     await session.commit()
                 logger.info(
@@ -386,7 +418,7 @@ class VideoPipelineWorker:
             if video:
                 now = datetime.now(timezone.utc)
                 video.overall_status = VideoOverallStatus.COMPLETED
-                video.completed_at = now
+                video.completed_at = video.completed_at or now
                 video.updated_at = now
                 await repo.db.flush()
                 logger.info(

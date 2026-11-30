@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 
 from pydantic import Field, model_validator
@@ -35,9 +36,14 @@ class Settings(BaseSettings):
 
     openai_api_key: str = ""
     gemini_api_key: str = ""
-    ai_primary_model: str = "gpt-4o-mini"
-    ai_fallback_model: str = "gemini-2.5-flash"
-    embedding_model: str = "text-embedding-3-small"
+    gemini_api_keys: list[str] = Field(default_factory=list)
+    gemini_api_key_1: str = ""
+    gemini_api_key_2: str = ""
+    gemini_api_key_3: str = ""
+    ai_primary_model: str = "gemini-3.5-flash-lite"
+    ai_fallback_model: str = "gemini-3.5-flash"
+    embedding_provider: str = "gemini"
+    embedding_model: str = "gemini-embedding-2"
     embedding_dim: int = 1536
 
     whisper_model_size: str = "small"
@@ -71,6 +77,45 @@ class Settings(BaseSettings):
         if self.embedding_dim <= 0:
             raise ValueError("EMBEDDING_DIM must be greater than zero")
         return self
+
+    @property
+    def resolved_gemini_api_keys(self) -> list[str]:
+        """Collect all configured Gemini API keys in deterministic order without duplicates."""
+        candidates: list[str] = [
+            *self.gemini_api_keys,
+            self.gemini_api_key,
+            self.gemini_api_key_1,
+            self.gemini_api_key_2,
+            self.gemini_api_key_3,
+        ]
+        # Also pick up any additional GEMINI_API_KEY_<N> environment variables if defined.
+        numbered_envs = sorted(
+            (int(k.removeprefix("GEMINI_API_KEY_")), v)
+            for k, v in os.environ.items()
+            if k.startswith("GEMINI_API_KEY_") and k.removeprefix("GEMINI_API_KEY_").isdigit()
+        )
+        candidates.extend(val for _, val in numbered_envs)
+
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw in candidates:
+            key = raw.strip()
+            if key and key not in seen:
+                deduped.append(key)
+                seen.add(key)
+        return deduped
+
+    @property
+    def embedding_max_input_tokens(self) -> int:
+        """Return max input token limit for the configured embedding model."""
+        model = self.embedding_model.lower()
+        if "gemini-embedding-001" in model:
+            return 2048
+        if "gemini-embedding-2" in model:
+            return 8192
+        if "text-embedding-3-" in model:
+            return 8191
+        return 2048
 
 
 @lru_cache
