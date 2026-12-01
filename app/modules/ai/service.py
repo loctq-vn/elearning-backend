@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 from uuid import UUID, uuid5
 
 from pydantic import ValidationError
@@ -28,11 +30,23 @@ from app.adapters.ai.prompts import (
     DEFAULT_OUT_OF_SCOPE_ANSWER,
     build_no_match_answer,
     build_rag_prompt,
+    build_summary_prompt,
+    count_transcript_words,
     format_timestamp_label,
     parse_rag_answer,
+    parse_summary_output,
 )
+from app.adapters.ai.prompts.summarize import MIN_SUMMARY_TRANSCRIPT_WORDS
 from app.core.errors import AppError
-from app.db.models.schema import AIFeedback, AIQALog, UserRole, VideoOverallStatus
+from app.core.rate_limit import DailyQuotaTracker, summary_quota_tracker
+from app.db.models.schema import (
+    AIFeedback,
+    AIQALog,
+    CourseStatus,
+    SummaryScope,
+    UserRole,
+    VideoOverallStatus,
+)
 from app.db.session import async_session_factory
 from app.modules.ai.chunker import chunk_transcript_segments
 from app.modules.ai.repository import (
@@ -50,7 +64,10 @@ from app.modules.ai.schemas import (
     AskAIResponse,
     ChatHistoryResponse,
     ChatMessageOut,
+    KeyTimestampOut,
     SuggestedQuestionsResponse,
+    SummarizeRequest,
+    SummarizeResponse,
 )
 from app.modules.transcripts.repository import TranscriptRepository
 
@@ -69,6 +86,7 @@ __all__ = [
     "AIIndexingService",
     "AIQAService",
     "AIRetrievalService",
+    "AISummaryService",
     "IndexingResult",
     "RankedChunkMatch",
     "RetrievalResult",
@@ -454,14 +472,14 @@ def _validate_lesson_enrollment_access(
     *,
     user_role: UserRole,
 ) -> LessonQAContext:
-    """Verify lesson exists and the caller is enrolled, allowed trial, or admin."""
-    if ctx is None:
+    """Verify lesson exists, its course is published (for students), and caller has access."""
+    is_admin = user_role == UserRole.ADMIN
+    if ctx is None or (ctx.course_status != CourseStatus.PUBLISHED and not is_admin):
         raise AppError(
             status_code=404,
             code="NOT_FOUND",
             message="Không tìm thấy bài giảng yêu cầu.",
         )
-    is_admin = user_role == UserRole.ADMIN
     if not (is_admin or ctx.is_trial_allowed or ctx.is_enrolled):
         raise AppError(
             status_code=403,
@@ -541,28 +559,33 @@ def _parse_stored_sources(raw_sources: object) -> list[AISourceOut]:
     return parsed
 
 
-def _expand_qa_log_messages(log: AIQALog) -> list[ChatMessageOut]:
-    """Convert one completed ``AIQALog`` row into user + ai ``ChatMessageOut`` pair."""
-    messages = [
-        ChatMessageOut(
-            id=uuid5(log.id, "user"),
-            role="user",
-            content=log.question,
-            sources=None,
-            created_at=log.created_at,
-        )
-    ]
-    if log.answer is not None:
-        messages.append(
-            ChatMessageOut(
-                id=log.id,
-                role="ai",
-                content=log.answer,
-                sources=_parse_stored_sources(log.sources),
-                created_at=log.created_at,
-            )
-        )
-    return messages
+def _expand_qa_log_messages(
+    log: AIQALog,
+    *,
+    order: Literal["asc", "desc"] = "desc",
+) -> list[ChatMessageOut]:
+    """Convert one completed ``AIQALog`` row into user + ai ``ChatMessageOut`` items."""
+    user_msg = ChatMessageOut(
+        id=uuid5(log.id, "user"),
+        role="user",
+        content=log.question,
+        sources=None,
+        is_out_of_scope=None,
+        created_at=log.created_at,
+    )
+    if log.answer is None:
+        return [user_msg]
+
+    sources = _parse_stored_sources(log.sources)
+    ai_msg = ChatMessageOut(
+        id=log.id,
+        role="ai",
+        content=log.answer,
+        sources=sources,
+        is_out_of_scope=(len(sources) == 0),
+        created_at=log.created_at,
+    )
+    return [ai_msg, user_msg] if order == "desc" else [user_msg, ai_msg]
 
 
 def _raise_quota_exceeded(*, daily_limit: int, reset_at: datetime) -> None:
@@ -818,39 +841,60 @@ class AIQAService:
         lesson_id: UUID,
         page: int = 1,
         page_size: int = 50,
+        order: Literal["asc", "desc"] = "desc",
+        now: datetime | None = None,
     ) -> ChatHistoryResponse:
-        """Return paginated user/AI chat messages for ``lesson_id`` sorted oldest-first."""
+        """Return paginated user/AI chat messages for ``lesson_id`` plus daily Q&A quota."""
         safe_page = max(1, page)
         safe_page_size = max(1, page_size)
         msg_start = (safe_page - 1) * safe_page_size
         msg_end = msg_start + safe_page_size
         log_offset = msg_start // 2
         log_limit = ((msg_end - 1) // 2) - log_offset + 1
+        day_start_utc, day_end_utc, _ = local_day_bounds_utc(now=now)
 
         async with self.session_factory() as session:
             ai_repo = AIRepository(session)
+            runtime_cfg = await ai_repo.get_runtime_config()
             _validate_lesson_enrollment_access(
                 await ai_repo.get_lesson_qa_context(lesson_id=lesson_id, user_id=user_id),
                 user_role=user_role,
+            )
+            used_today = await ai_repo.count_daily_qa_usage(
+                user_id=user_id,
+                day_start_utc=day_start_utc,
+                day_end_utc=day_end_utc,
             )
             logs, total_logs = await ai_repo.list_chat_history_logs(
                 user_id=user_id,
                 lesson_id=lesson_id,
                 offset=log_offset,
                 limit=log_limit,
+                order=order,
             )
 
+        questions_remaining = max(0, runtime_cfg.ai_qa_daily_limit - used_today)
         total_messages = total_logs * 2
         if msg_start >= total_messages or not logs:
-            return ChatHistoryResponse(data=[], total=total_messages)
+            return ChatHistoryResponse(
+                data=[],
+                total=total_messages,
+                questions_remaining=questions_remaining,
+                daily_limit=runtime_cfg.ai_qa_daily_limit,
+            )
 
         expanded: list[ChatMessageOut] = []
         for log in logs:
-            expanded.extend(_expand_qa_log_messages(log))
+            expanded.extend(_expand_qa_log_messages(log, order=order))
 
         slice_offset = msg_start % 2
         paged_messages = expanded[slice_offset : slice_offset + safe_page_size]
-        return ChatHistoryResponse(data=paged_messages, total=total_messages)
+        return ChatHistoryResponse(
+            data=paged_messages,
+            total=total_messages,
+            questions_remaining=questions_remaining,
+            daily_limit=runtime_cfg.ai_qa_daily_limit,
+        )
 
     async def get_suggested_questions(
         self,
@@ -899,4 +943,226 @@ class AIQAService:
             message_id=updated.id,
             feedback=payload.feedback,
             message="Cảm ơn phản hồi của bạn.",
+        )
+
+
+def _serialize_summary_content(
+    summary: str,
+    key_timestamps: Sequence[KeyTimestampOut],
+) -> str:
+    payload = {
+        "summary": summary,
+        "key_timestamps": [item.model_dump(mode="json") for item in key_timestamps],
+    }
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _deserialize_summary_content(raw_content: str) -> tuple[str, list[KeyTimestampOut]]:
+    try:
+        parsed = json.loads(raw_content)
+    except ValueError:
+        return raw_content, []
+
+    if isinstance(parsed, dict) and isinstance(parsed.get("summary"), str):
+        timestamps: list[KeyTimestampOut] = []
+        raw_items = parsed.get("key_timestamps")
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    timestamps.append(KeyTimestampOut.model_validate(item))
+                except ValidationError:
+                    continue
+        return parsed["summary"], timestamps
+
+    return raw_content, []
+
+
+def _raise_summary_quota_exceeded(*, daily_limit: int, reset_at: datetime) -> None:
+    raise AppError(
+        status_code=429,
+        code="AI_QUOTA_EXCEEDED",
+        message="Bạn đã sử dụng hết lượt tóm tắt AI hôm nay.",
+        details={
+            "summaries_remaining": 0,
+            "daily_limit": daily_limit,
+            "reset_at": reset_at.isoformat(),
+        },
+        headers={
+            "X-AI-Summary-Remaining": "0",
+            "X-AI-Summary-Daily-Limit": str(daily_limit),
+        },
+    )
+
+
+class AISummaryService:
+    """Orchestrates lesson/chapter transcript validation, summary caching, quota, and LLM calls."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[AsyncSession] = async_session_factory,
+        llm_adapter: LLMProvider | None = None,
+        quota_tracker: DailyQuotaTracker = summary_quota_tracker,
+    ) -> None:
+        self.session_factory = session_factory
+        self.llm_adapter = llm_adapter or create_llm_adapter()
+        self.quota_tracker = quota_tracker
+
+    async def summarize_lesson(
+        self,
+        *,
+        user_id: UUID,
+        user_role: UserRole = UserRole.STUDENT,
+        lesson_id: UUID,
+        payload: SummarizeRequest,
+        now: datetime | None = None,
+    ) -> SummarizeResponse:
+        """Generate or return a cached lesson/chapter summary without holding DB locks during LLM."""
+        if payload.scope == "chapter" and payload.chapter_id is None:
+            raise AppError(
+                status_code=400,
+                code="VALIDATION_ERROR",
+                message="Vui lòng cung cấp chapter_id khi tóm tắt theo chương.",
+                details={"chapter_id": ["Field required when scope is 'chapter'"]},
+            )
+
+        day_start_utc, _, next_midnight_local = local_day_bounds_utc(now=now)
+        day_key = day_start_utc.date().isoformat()
+        db_scope = SummaryScope.CHAPTER if payload.scope == "chapter" else SummaryScope.LESSON
+        target_chapter_id = payload.chapter_id if payload.scope == "chapter" else None
+
+        # Phase 1: Access control, transcript check, cache lookup, and daily quota check.
+        async with self.session_factory() as session:
+            ai_repo = AIRepository(session)
+            runtime_cfg = await ai_repo.get_runtime_config()
+            lesson_ctx = _validate_lesson_access(
+                await ai_repo.get_lesson_qa_context(lesson_id=lesson_id, user_id=user_id),
+                user_role=user_role,
+            )
+
+            chapter_title: str | None = None
+            if payload.scope == "chapter":
+                assert target_chapter_id is not None
+                chapter = await ai_repo.get_chapter_in_course(
+                    chapter_id=target_chapter_id,
+                    course_id=lesson_ctx.course_id,
+                )
+                if chapter is None:
+                    raise AppError(
+                        status_code=404,
+                        code="NOT_FOUND",
+                        message="Không tìm thấy chương học yêu cầu.",
+                    )
+                chapter_title = chapter.title
+                transcript_version, segments = await ai_repo.get_chapter_transcript_for_summary(
+                    target_chapter_id
+                )
+            else:
+                transcript_version, segments = await ai_repo.get_lesson_transcript_for_summary(
+                    lesson_id
+                )
+
+            if count_transcript_words(segments) < MIN_SUMMARY_TRANSCRIPT_WORDS:
+                raise AppError(
+                    status_code=400,
+                    code="TRANSCRIPT_TOO_SHORT",
+                    message="Nội dung bài giảng quá ngắn để tóm tắt.",
+                )
+
+            used_today = self.quota_tracker.get_used((user_id, day_key))
+            cached = await ai_repo.get_cached_summary(
+                lesson_id=lesson_id,
+                scope=db_scope,
+                chapter_id=target_chapter_id,
+                transcript_version=transcript_version,
+            )
+            if cached is not None and not payload.force_regenerate:
+                cached_text, cached_timestamps = _deserialize_summary_content(cached.content)
+                remaining = max(0, runtime_cfg.ai_summary_daily_limit - used_today)
+                return SummarizeResponse(
+                    summary=cached_text,
+                    key_timestamps=cached_timestamps,
+                    is_cached=True,
+                    generated_at=cached.created_at,
+                    summaries_remaining=remaining,
+                    daily_limit=runtime_cfg.ai_summary_daily_limit,
+                )
+
+            if used_today >= runtime_cfg.ai_summary_daily_limit:
+                _raise_summary_quota_exceeded(
+                    daily_limit=runtime_cfg.ai_summary_daily_limit,
+                    reset_at=next_midnight_local,
+                )
+
+        # Phase 2: Call LLM outside any open DB transaction.
+        prompt = build_summary_prompt(
+            lesson_title=lesson_ctx.lesson_title,
+            scope=payload.scope,
+            chapter_title=chapter_title,
+            segments=segments,
+        )
+        try:
+            llm_result = await self.llm_adapter.generate_answer(
+                system_prompt=prompt.system_prompt,
+                user_prompt=prompt.user_prompt,
+                primary_model=runtime_cfg.llm_primary_model,
+                fallback_model=runtime_cfg.llm_fallback_model,
+            )
+        except LLMError as exc:
+            is_timeout = isinstance(exc, LLMTimeoutError) or exc.is_timeout
+            raise AppError(
+                status_code=504 if is_timeout else 502,
+                code="AI_TIMEOUT" if is_timeout else "AI_PROVIDER_ERROR",
+                message=(
+                    "AI xử lý tóm tắt quá lâu, vui lòng thử lại."
+                    if is_timeout
+                    else "Dịch vụ AI tạm thời không khả dụng, vui lòng thử lại."
+                ),
+            ) from exc
+
+        parsed = parse_summary_output(llm_result.text, segments=segments)
+        key_timestamps = [
+            KeyTimestampOut(
+                label=item.label,
+                start_time=item.start_time,
+                end_time=item.end_time,
+            )
+            for item in parsed.key_timestamps
+        ]
+        serialized = _serialize_summary_content(parsed.summary, key_timestamps)
+
+        # Phase 3: Persist summary cache and deduct daily summary quota.
+        async with self.session_factory() as session:
+            ai_repo = AIRepository(session)
+            saved = await ai_repo.upsert_summary(
+                lesson_id=lesson_id,
+                scope=db_scope,
+                chapter_id=target_chapter_id,
+                content=serialized,
+                model=llm_result.model,
+                transcript_version=transcript_version,
+                created_at=now,
+            )
+            await session.commit()
+
+        new_used = self.quota_tracker.increment((user_id, day_key))
+        summaries_remaining = max(0, runtime_cfg.ai_summary_daily_limit - new_used)
+        logger.info(
+            "AI Summary completed user=%s lesson=%s scope=%s model=%s latency_ms=%d remaining=%d",
+            user_id,
+            lesson_id,
+            payload.scope,
+            llm_result.model,
+            llm_result.latency_ms,
+            summaries_remaining,
+        )
+        return SummarizeResponse(
+            summary=parsed.summary,
+            key_timestamps=key_timestamps,
+            is_cached=False,
+            generated_at=saved.created_at,
+            summaries_remaining=summaries_remaining,
+            daily_limit=runtime_cfg.ai_summary_daily_limit,
         )

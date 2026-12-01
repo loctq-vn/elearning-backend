@@ -948,25 +948,25 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 
 | Field | Kiểu | Bắt buộc | Mô tả |
 |-------|------|:---:|-------|
-| `question` | `string` | ✅ | Câu hỏi, 5–500 ký tự |
+| `question` | `string` | ✅ | Câu hỏi, 5–500 ký tự (đếm **sau khi `trim()`** khoảng trắng hai đầu) |
 | `video_position_seconds` | `float` | ✅ | Vị trí video hiện tại (giây) — Backend dùng để khoanh vùng ngữ cảnh RAG. Đổi tên từ `current_timestamp` để tránh trùng với hàm SQL chuẩn. |
-| `chat_history_ids` | `array[string]?` | ❌ | Danh sách ID tin nhắn trước (nếu cần context multi-turn) |
+| `chat_history_ids` | `array[string]?` | ❌ | Danh sách tối đa **5 ID gần nhất** của tin nhắn **`role = "ai"`** (tức `id` từ `4.1` hoặc item `role = "ai"` trong `4.2`; không gửi ID của item `role = "user"`) để làm ngữ cảnh multi-turn |
 
-**BE trả về (Response 200):**
+**BE trả về (Response 200 — bọc `ApiResponse` theo Phụ lục C: `{"data": { ... }, "message": "OK"}`):**
 
-| Field | Kiểu | Mô tả |
-|-------|------|-------|
-| `id` | `string (UUID)` | PK tin nhắn AI |
-| `answer` | `string` | Nội dung câu trả lời (Markdown format) |
-| `sources` | `array[AISource]` | Danh sách nguồn trích dẫn từ transcript |
-| `processing_time` | `float` | Thời gian xử lý (giây) |
-| `questions_remaining` | `int` | Số lượt hỏi còn lại trong ngày |
-| `daily_limit` | `int` | Giới hạn hỏi/ngày |
-| `is_out_of_scope` | `boolean` | `true` khi câu hỏi không có căn cứ trong bài giảng (BR-10); khi đó `answer` là câu từ chối chuẩn và `sources` là mảng rỗng |
+| Field | Kiểu | Bắt buộc | Mô tả |
+|-------|------|:---:|-------|
+| `id` | `string (UUID)` | ✅ | PK tin nhắn AI |
+| `answer` | `string` | ✅ | Nội dung câu trả lời (Markdown format) |
+| `sources` | `array[AISource]` | ✅ | Danh sách nguồn trích dẫn từ transcript (mảng rỗng nếu `is_out_of_scope = true`) |
+| `processing_time` | `float` | ✅ | Thời gian xử lý (giây) |
+| `questions_remaining` | `int` | ✅ | Số lượt hỏi còn lại trong ngày (luôn non-null, kể cả khi `is_out_of_scope = true`) |
+| `daily_limit` | `int` | ✅ | Giới hạn hỏi/ngày (luôn non-null, mặc định `50`) |
+| `is_out_of_scope` | `boolean` | ✅ | `true` khi câu hỏi không có căn cứ trong bài giảng (BR-10); khi đó `answer` là câu từ chối chuẩn và `sources` là mảng rỗng |
 
 > Khi không có đoạn transcript nào đạt ngưỡng tương đồng 0.72, Backend **không** gọi mô hình ngôn ngữ mà trả ngay HTTP **200** kèm `is_out_of_scope = true`. Đây là kết quả nghiệp vụ bình thường, không phải lỗi. Mã lỗi `AI_OUT_OF_SCOPE` không còn được trả về cho trường hợp này.
 >
-> Câu hỏi bị từ chối **vẫn được ghi** vào `ai_qa_logs` và **vẫn tính** vào hạn mức 50 câu/ngày.
+> Câu hỏi bị từ chối (`is_out_of_scope = true`) **vẫn được ghi** vào `ai_qa_logs` và **vẫn tính** vào hạn mức 50 câu/ngày. Ngược lại, các request gặp lỗi hệ thống `5xx` (`500`, `502`, `504`) **không bị trừ** vào hạn mức ngày.
 >
 > Hạn mức theo ngày được tính theo múi giờ `Asia/Ho_Chi_Minh` (UTC+7), reset lúc 00:00 giờ Việt Nam.
 
@@ -988,15 +988,21 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 |--------|------|-------|
 | `X-AI-Questions-Remaining` | `int` | Số lượt hỏi còn lại |
 | `X-AI-Daily-Limit` | `int` | Tổng giới hạn/ngày |
+| `Retry-After` | `int` | Số giây cần chờ (chỉ trả về khi gặp `429 RATE_LIMITED`) |
 
 **Mã lỗi:**
 
 | HTTP Code | Error Code | Ý nghĩa | FE hiển thị |
 |-----------|------------|----------|-------------|
-| `400` | `QUESTION_TOO_SHORT` | Câu hỏi < 5 ký tự | Inline error |
+| `400` | `QUESTION_TOO_SHORT` | Câu hỏi < 5 ký tự (sau `trim()`) | Inline error |
+| `400` | `VALIDATION_ERROR` | Câu hỏi > 500 ký tự (sau `trim()`) hoặc sai định dạng | Inline error |
 | `403` | `NOT_ENROLLED` | Chưa mua khóa | Toast: "Vui lòng mua khóa học" |
-| `429` | `AI_QUOTA_EXCEEDED` | Hết lượt hỏi AI hôm nay | Banner: "Bạn đã sử dụng hết lượt hỏi AI hôm nay" |
-| `504` | `AI_TIMEOUT` | AI xử lý quá lâu (> 30s) | Bubble lỗi: "AI đang gặp sự cố" + nút "Thử lại" |
+| `404` | `NOT_FOUND` | `lesson_id` không tồn tại hoặc khóa học chưa publish | Toast / Error state |
+| `422` | `VIDEO_NOT_READY` | Video bài giảng chưa xử lý xong | Toast thông báo chờ |
+| `429` | `AI_QUOTA_EXCEEDED` | Hết lượt hỏi AI hôm nay (50 câu/ngày) | Banner: "Bạn đã sử dụng hết lượt hỏi AI hôm nay" |
+| `429` | `RATE_LIMITED` | Gửi quá nhanh (> 10 request/phút/user), kèm header `Retry-After` | Toast chờ theo `Retry-After` |
+| `502` | `AI_PROVIDER_ERROR` | Mô hình AI / Embedding lỗi hoặc không phản hồi | Bubble lỗi + nút "Thử lại" |
+| `504` | `AI_TIMEOUT` | AI xử lý quá thời gian (ngưỡng BE: **60s** tổng cộng = 30s/model × tối đa 2 model; FE nên đặt read timeout ≥ 65s) | Bubble lỗi: "AI đang gặp sự cố" + nút "Thử lại" |
 
 ---
 
@@ -1011,24 +1017,32 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | Param | Kiểu | Bắt buộc | Mô tả |
 |-------|------|:---:|-------|
 | `page` | `int` | ❌ | Default: `1` |
-| `page_size` | `int` | ❌ | Default: `50` |
+| `page_size` | `int` | ❌ | Default: `50` (max `100`) |
+| `order` | `string` | ❌ | `enum("desc", "asc")`, default: `"desc"` (`page=1` trả 50 tin **mới nhất**; trong cùng 1 lượt hỏi-đáp, tin `ai` đứng trước tin `user` khi `desc`) |
 
-**BE trả về (Response 200):**
+**BE trả về (Response 200 — object phẳng, không bọc `ApiResponse`):**
 
 | Field | Kiểu | Mô tả |
 |-------|------|-------|
-| `data` | `array[ChatMessage]` | Danh sách tin nhắn, sort `created_at` asc |
-| `total` | `int` | Tổng số tin nhắn |
+| `data` | `array[ChatMessage]` | Danh sách tin nhắn theo thứ tự `order` |
+| `total` | `int` | Tổng số tin nhắn (chỉ tính các lượt đã hoàn tất) |
+| `questions_remaining` | `int` | Số lượt hỏi AI còn lại trong ngày của học viên |
+| `daily_limit` | `int` | Hạn mức hỏi AI/ngày (mặc định `50`) |
+
+> Response cũng trả kèm header `X-AI-Questions-Remaining` và `X-AI-Daily-Limit`.
 
 **Object `ChatMessage`:**
 
 | Field | Kiểu | Mô tả |
 |-------|------|-------|
-| `id` | `string (UUID)` | PK |
+| `id` | `string (UUID)` | PK (với `role = "ai"` là ID gốc dùng cho feedback `4.4` và `chat_history_ids` ở `4.1`) |
 | `role` | `string` | `enum("user", "ai")` |
 | `content` | `string` | Nội dung tin nhắn |
-| `sources` | `array[AISource]?` | Nguồn trích dẫn (chỉ có khi `role = ai`) |
+| `sources` | `array[AISource]?` | Nguồn trích dẫn (chỉ có khi `role = "ai"`) |
+| `is_out_of_scope` | `boolean?` | `true` nếu câu trả lời bị từ chối ngoài phạm vi (chỉ có khi `role = "ai"`) |
 | `created_at` | `string (ISO 8601)` | Thời điểm gửi |
+
+**Mã lỗi:** `403 NOT_ENROLLED`, `404 NOT_FOUND` (`lesson_id` không tồn tại hoặc khóa học chưa publish).
 
 ---
 
@@ -1038,11 +1052,13 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 |---|-----------|----------|
 | 4.3 | Lấy chip gợi ý câu hỏi cho bài giảng | `GET /api/lessons/{lesson_id}/suggested-questions` |
 
-**BE trả về (Response 200):**
+**BE trả về (Response 200 — object phẳng `{"data": [...]}`):**
 
 | Field | Kiểu | Mô tả |
 |-------|------|-------|
 | `data` | `array[string]` | 3–4 câu hỏi gợi ý |
+
+**Mã lỗi:** `403 NOT_ENROLLED`, `404 NOT_FOUND` (`lesson_id` không tồn tại hoặc khóa học chưa publish).
 
 ---
 
@@ -1058,7 +1074,7 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 |-------|------|:---:|-------|
 | `feedback` | `string` | ✅ | `enum("up", "down")` |
 
-**BE trả về (Response 200):**
+**BE trả về (Response 200 — object phẳng ở mức gốc, ngoại lệ của Phụ lục C):**
 
 | Field | Kiểu | Mô tả |
 |-------|------|-------|
@@ -1092,14 +1108,18 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | `chapter_id` | `string (UUID)` | ❌ | Bắt buộc nếu `scope = "chapter"` |
 | `force_regenerate` | `boolean` | ❌ | `true` để bypass cache server-side. Default: `false` |
 
-**BE trả về (Response 200):**
+**BE trả về (Response 200 — bọc `ApiResponse` theo Phụ lục C: `{"data": { ... }, "message": "OK"}`):**
 
-| Field | Kiểu | Mô tả |
-|-------|------|-------|
-| `summary` | `string` | Bản tóm tắt (Markdown format, bullet points) |
-| `key_timestamps` | `array[KeyTimestamp]` | Mốc thời gian đáng chú ý |
-| `is_cached` | `boolean` | `true` nếu trả từ cache |
-| `generated_at` | `string (ISO 8601)` | Thời điểm tạo bản tóm tắt |
+| Field | Kiểu | Bắt buộc | Mô tả |
+|-------|------|:---:|-------|
+| `summary` | `string` | ✅ | Bản tóm tắt (Markdown format, bullet points) |
+| `key_timestamps` | `array[KeyTimestamp]` | ✅ | Mốc thời gian đáng chú ý |
+| `is_cached` | `boolean` | ✅ | `true` nếu trả từ cache |
+| `generated_at` | `string (ISO 8601)` | ✅ | Thời điểm tạo bản tóm tắt |
+| `summaries_remaining` | `int` | ✅ | Số lượt tóm tắt còn lại trong ngày (hạn mức **riêng**, không dùng chung với 50 lượt hỏi Q&A) |
+| `daily_limit` | `int` | ✅ | Giới hạn tóm tắt/ngày (mặc định `10`, cấu hình qua `ai_summary_daily_limit`) |
+
+> Response trả kèm header `X-AI-Summary-Remaining` và `X-AI-Summary-Daily-Limit`. Các lượt trả từ cache (`is_cached = true`) và các lỗi `5xx` **không trừ** hạn mức ngày.
 
 **Object `KeyTimestamp`:**
 
@@ -1113,9 +1133,15 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 
 | HTTP Code | Error Code | Ý nghĩa | FE hiển thị |
 |-----------|------------|----------|-------------|
-| `400` | `TRANSCRIPT_TOO_SHORT` | Nội dung quá ngắn để tóm tắt | Text: "Nội dung bài giảng quá ngắn để tóm tắt." |
-| `429` | `AI_QUOTA_EXCEEDED` | Hết lượt sử dụng AI | Banner warning |
-| `504` | `AI_TIMEOUT` | Timeout tạo tóm tắt | Card lỗi + nút "Thử lại" |
+| `400` | `TRANSCRIPT_TOO_SHORT` | Nội dung < 100 từ để tóm tắt | Text: "Nội dung bài giảng quá ngắn để tóm tắt." |
+| `400` | `VALIDATION_ERROR` | Thiếu `chapter_id` khi `scope = "chapter"` hoặc sai định dạng | Inline error |
+| `403` | `NOT_ENROLLED` | Chưa mua khóa học | Toast: "Vui lòng mua khóa học" |
+| `404` | `NOT_FOUND` | `lesson_id` / `chapter_id` không tồn tại hoặc khóa học chưa publish | Toast / Error state |
+| `422` | `VIDEO_NOT_READY` | Video bài giảng chưa xử lý xong | Toast thông báo chờ |
+| `429` | `AI_QUOTA_EXCEEDED` | Hết lượt tóm tắt AI trong ngày (10 lượt/ngày) | Banner warning |
+| `429` | `RATE_LIMITED` | Gửi quá nhanh (> 10 request/phút/user), kèm header `Retry-After` | Toast chờ theo `Retry-After` |
+| `502` | `AI_PROVIDER_ERROR` | Mô hình AI lỗi / không phản hồi | Card lỗi + nút "Thử lại" |
+| `504` | `AI_TIMEOUT` | Timeout tạo tóm tắt (ngưỡng BE 60s tổng cộng) | Card lỗi + nút "Thử lại" |
 
 ---
 
@@ -2188,11 +2214,11 @@ FE gửi lên: Header `Authorization` (Admin).
 | `404` | `NOT_FOUND` | Tài nguyên không tồn tại | Tất cả GET by ID |
 | `409` | `CONFLICT` | Xung đột dữ liệu (trùng, đã tồn tại) | Register, Enroll, Delete |
 | `413` | `PAYLOAD_TOO_LARGE` | File upload quá lớn | Upload endpoints |
-| `429` | `RATE_LIMITED` | Quá nhiều request | Login, AI Q&A, OTP |
+| `429` | `RATE_LIMITED` | Quá nhiều request (nhóm AI: 10 req/phút/user, kèm header `Retry-After`) | Login, AI Q&A, AI Summary, OTP |
 | `500` | `INTERNAL_ERROR` | Lỗi hệ thống | Tất cả |
-| `502` | `BAD_GATEWAY` | Service phụ thuộc không phản hồi | PayOS, AI service |
+| `502` | `BAD_GATEWAY` / `AI_PROVIDER_ERROR` | Service phụ thuộc lỗi (nhóm AI dùng `AI_PROVIDER_ERROR`) | PayOS (`BAD_GATEWAY`), AI service (`AI_PROVIDER_ERROR`) |
 | `503` | `SERVICE_UNAVAILABLE` | Service tạm ngừng | Pipeline, AI |
-| `504` | `GATEWAY_TIMEOUT` | Timeout từ service phụ thuộc | AI Q&A, AI Summary |
+| `504` | `GATEWAY_TIMEOUT` / `AI_TIMEOUT` | Timeout từ service phụ thuộc (nhóm AI dùng `AI_TIMEOUT`) | AI Q&A & AI Summary (`AI_TIMEOUT`), các dịch vụ khác (`GATEWAY_TIMEOUT`) |
 
 ---
 

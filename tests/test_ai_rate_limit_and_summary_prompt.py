@@ -1,0 +1,87 @@
+"""Unit tests for in-memory AI rate limiter, daily summary quota, and summary prompt helpers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from uuid import uuid4
+
+import pytest
+
+from app.adapters.ai.prompts import (
+    MIN_SUMMARY_TRANSCRIPT_WORDS,
+    build_summary_prompt,
+    count_transcript_words,
+    parse_summary_output,
+)
+from app.core.errors import AppError
+from app.core.rate_limit import (
+    DailyQuotaTracker,
+    SlidingWindowRateLimiter,
+    enforce_ai_rate_limit,
+)
+
+
+@dataclass(frozen=True)
+class _Seg:
+    text: str
+    start_time: float
+    end_time: float
+
+
+def test_sliding_window_rate_limiter_enforces_limit_and_retry_after() -> None:
+    now = 100.0
+    limiter = SlidingWindowRateLimiter(time_fn=lambda: now)
+    uid = uuid4()
+
+    for _ in range(10):
+        enforce_ai_rate_limit(user_id=uid, action="ai_ask", limit=10, window_seconds=60, limiter=limiter)
+
+    with pytest.raises(AppError) as exc:
+        enforce_ai_rate_limit(user_id=uid, action="ai_ask", limit=10, window_seconds=60, limiter=limiter)
+    assert exc.value.status_code == 429
+    assert exc.value.code == "RATE_LIMITED"
+    assert exc.value.headers == {"Retry-After": "60"}
+
+    # Advance 61s -> window expires and requests succeed again
+    now = 161.0
+    enforce_ai_rate_limit(user_id=uid, action="ai_ask", limit=10, window_seconds=60, limiter=limiter)
+
+
+def test_daily_quota_tracker_counts_per_user_and_day() -> None:
+    tracker = DailyQuotaTracker()
+    uid = uuid4()
+    assert tracker.get_used((uid, "2026-12-01")) == 0
+    assert tracker.increment((uid, "2026-12-01")) == 1
+    assert tracker.increment((uid, "2026-12-01")) == 2
+    assert tracker.get_used((uid, "2026-12-02")) == 0
+
+
+def test_summary_prompt_word_count_and_output_parsing() -> None:
+    segs = [
+        _Seg(text=" ".join(["đệ quy"] * 60), start_time=0.0, end_time=30.0),
+        _Seg(text=" ".join(["base case"] * 50), start_time=30.0, end_time=75.0),
+    ]
+    assert count_transcript_words(segs) >= MIN_SUMMARY_TRANSCRIPT_WORDS
+
+    bundle = build_summary_prompt(
+        lesson_title="Bài 3: Đệ quy",
+        scope="full",
+        chapter_title=None,
+        segments=segs,
+    )
+    assert "Bài 3: Đệ quy" in bundle.user_prompt
+    assert "00:00" in bundle.user_prompt
+
+    # Fenced JSON response parses cleanly
+    parsed = parse_summary_output(
+        '```json\n{"summary": "- Ý chính 1", "key_timestamps": [{"label": "Mở đầu", "start_time": 0, "end_time": 30}]}\n```',
+        segments=segs,
+    )
+    assert parsed.summary == "- Ý chính 1"
+    assert len(parsed.key_timestamps) == 1
+    assert parsed.key_timestamps[0].label == "Mở đầu"
+
+    # Plain markdown fallback derives key timestamps from segments
+    fallback = parse_summary_output("- Ý chính markdown", segments=segs)
+    assert fallback.summary == "- Ý chính markdown"
+    assert len(fallback.key_timestamps) >= 1

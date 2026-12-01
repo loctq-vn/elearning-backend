@@ -11,7 +11,8 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from app.adapters.ai.llm import LLMGenerateResult, LLMTimeoutError
+from app.adapters.ai.llm import LLMGenerateResult, LLMProviderError, LLMTimeoutError
+from app.core.rate_limit import ai_rate_limiter, summary_quota_tracker
 from app.core.security import create_access_token, get_password_hash
 from app.db.models.schema import (
     AIFeedback,
@@ -25,6 +26,7 @@ from app.db.models.schema import (
     Lesson,
     LessonChunk,
     Transcript,
+    TranscriptSegment,
     User,
     UserRole,
     Video,
@@ -32,8 +34,17 @@ from app.db.models.schema import (
 )
 from app.db.session import async_session_factory
 from app.main import app
-from app.modules.ai.router import get_ai_qa_service
-from app.modules.ai.service import AIQAService
+from app.modules.ai.router import (
+    get_ai_qa_service,
+    get_ai_summary_service,
+)
+from app.modules.ai.service import AIQAService, AISummaryService
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limit_and_summary_quota() -> None:
+    ai_rate_limiter.reset()
+    summary_quota_tracker.reset()
 
 
 def _unit_vec_at(dim_scores: dict[int, float], dim: int = 1536) -> list[float]:
@@ -528,7 +539,7 @@ async def test_chat_history_and_suggested_questions() -> None:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as ac:
-        # Full chat history (failed log excluded, other user's log excluded)
+        # Full chat history (default order=desc: newest first, failed log & other user excluded)
         hist = await ac.get(
             f"/api/lessons/{fx['lesson_paid_id']}/chat-history",
             headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
@@ -536,17 +547,35 @@ async def test_chat_history_and_suggested_questions() -> None:
         assert hist.status_code == 200, hist.text
         hist_json = hist.json()
         assert hist_json["total"] == 4
-        msgs = hist_json["data"]
-        assert [m["role"] for m in msgs] == ["user", "ai", "user", "ai"]
-        assert msgs[0]["content"] == "Đệ quy là gì?"
-        assert "sources" not in msgs[0]
-        assert msgs[1]["id"] == str(log1_id)
-        assert msgs[1]["sources"][0]["chunk_id"] == str(fx["chunk_paid_id"])
-        assert msgs[2]["content"] == "Base case để làm gì?"
-        assert msgs[3]["id"] == str(log2_id)
-        assert msgs[3]["sources"] == []
+        assert hist_json["daily_limit"] >= 1
+        assert hist_json["questions_remaining"] == hist_json["daily_limit"] - 2
+        assert hist.headers["X-AI-Questions-Remaining"] == str(hist_json["questions_remaining"])
+        assert hist.headers["X-AI-Daily-Limit"] == str(hist_json["daily_limit"])
 
-        # Odd page_size pagination boundary check
+        msgs = hist_json["data"]
+        assert [m["role"] for m in msgs] == ["ai", "user", "ai", "user"]
+        assert msgs[0]["id"] == str(log2_id)
+        assert msgs[0]["sources"] == []
+        assert msgs[0]["is_out_of_scope"] is True
+        assert msgs[1]["content"] == "Base case để làm gì?"
+        assert "sources" not in msgs[1]
+        assert "is_out_of_scope" not in msgs[1]
+        assert msgs[2]["id"] == str(log1_id)
+        assert msgs[2]["sources"][0]["chunk_id"] == str(fx["chunk_paid_id"])
+        assert msgs[2]["is_out_of_scope"] is False
+        assert msgs[3]["content"] == "Đệ quy là gì?"
+
+        # Explicit order=asc returns oldest first
+        hist_asc = await ac.get(
+            f"/api/lessons/{fx['lesson_paid_id']}/chat-history",
+            params={"order": "asc"},
+            headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+        )
+        assert hist_asc.status_code == 200
+        assert [m["role"] for m in hist_asc.json()["data"]] == ["user", "ai", "user", "ai"]
+        assert hist_asc.json()["data"][1]["id"] == str(log1_id)
+
+        # Odd page_size pagination boundary check (in default desc order -> oldest user msg on page 2)
         page2 = await ac.get(
             f"/api/lessons/{fx['lesson_paid_id']}/chat-history",
             params={"page": 2, "page_size": 3},
@@ -555,8 +584,8 @@ async def test_chat_history_and_suggested_questions() -> None:
         assert page2.status_code == 200
         assert page2.json()["total"] == 4
         assert len(page2.json()["data"]) == 1
-        assert page2.json()["data"][0]["id"] == str(log2_id)
-        assert page2.json()["data"][0]["role"] == "ai"
+        assert page2.json()["data"][0]["role"] == "user"
+        assert page2.json()["data"][0]["content"] == "Đệ quy là gì?"
 
         # Non-enrolled forbidden
         forbidden_hist = await ac.get(
@@ -680,3 +709,281 @@ async def test_openapi_exposes_all_e3_endpoints() -> None:
         assert "get" in paths["/api/lessons/{lesson_id}/suggested-questions"]
         assert "/api/ai-messages/{message_id}/feedback" in paths
         assert "post" in paths["/api/ai-messages/{message_id}/feedback"]
+        assert "/api/lessons/{lesson_id}/summarize" in paths
+        assert "post" in paths["/api/lessons/{lesson_id}/summarize"]
+
+
+@pytest.mark.asyncio
+async def test_ai_unpublished_course_returns_404_and_rate_limit() -> None:
+    """Verify 404 NOT_FOUND for draft courses and 429 RATE_LIMITED with Retry-After."""
+    fx = await _seed_e3_fixture()
+    suffix = uuid4().hex[:8]
+    async with async_session_factory() as session:
+        cat = Category(id=uuid4(), name=f"Draft Cat {suffix}", slug=f"draft-cat-{suffix}")
+        draft_course = Course(
+            id=uuid4(),
+            title=f"Draft Course {suffix}",
+            category_id=cat.id,
+            price=0,
+            status=CourseStatus.DRAFT,
+        )
+        draft_chapter = Chapter(
+            id=uuid4(), course_id=draft_course.id, title="Draft Ch", order_index=0
+        )
+        draft_lesson = Lesson(
+            id=uuid4(),
+            chapter_id=draft_chapter.id,
+            course_id=draft_course.id,
+            title="Bài nháp",
+            order_index=0,
+            is_trial_allowed=True,
+        )
+        draft_video = Video(
+            id=uuid4(),
+            lesson_id=draft_lesson.id,
+            original_filename="draft.mp4",
+            file_size_bytes=512,
+            mime_type="video/mp4",
+            overall_status=VideoOverallStatus.COMPLETED,
+        )
+        session.add(cat)
+        await session.flush()
+        session.add(draft_course)
+        await session.flush()
+        session.add(draft_chapter)
+        await session.flush()
+        session.add(draft_lesson)
+        await session.flush()
+        session.add(draft_video)
+        await session.commit()
+
+    service = AIQAService(
+        embedding_adapter=_StubEmbeddingAdapter(),
+        llm_adapter=_StubLLMAdapter(),
+    )
+    app.dependency_overrides[get_ai_qa_service] = lambda: service
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            for method, url, kwargs in (
+                (
+                    "POST",
+                    f"/api/lessons/{draft_lesson.id}/ask",
+                    {"json": {"question": "Bài này nói gì?", "video_position_seconds": 5.0}},
+                ),
+                ("GET", f"/api/lessons/{draft_lesson.id}/chat-history", {}),
+                ("GET", f"/api/lessons/{draft_lesson.id}/suggested-questions", {}),
+                ("POST", f"/api/lessons/{draft_lesson.id}/summarize", {"json": {}}),
+            ):
+                res = await ac.request(
+                    method,
+                    url,
+                    headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                    **kwargs,
+                )
+                assert res.status_code == 404, (url, res.text)
+                assert res.json()["error"]["code"] == "NOT_FOUND"
+
+            # Trigger 429 RATE_LIMITED after 10 requests/minute on /ask
+            ai_rate_limiter.reset()
+            for _ in range(10):
+                ok = await ac.post(
+                    f"/api/lessons/{fx['lesson_paid_id']}/ask",
+                    headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                    json={"question": "Đệ quy là gì?", "video_position_seconds": 60.0},
+                )
+                assert ok.status_code == 200, ok.text
+
+            limited = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/ask",
+                headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                json={"question": "Đệ quy là gì?", "video_position_seconds": 60.0},
+            )
+            assert limited.status_code == 429
+            assert limited.json()["error"]["code"] == "RATE_LIMITED"
+            assert int(limited.headers["Retry-After"]) >= 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_summarize_endpoint_caching_validation_quota_and_errors() -> None:
+    """Contract 08 §5.1: Verify full/chapter summarization, caching, 10/day quota, and errors."""
+    fx = await _seed_e3_fixture()
+    long_text_part = " ".join(["Đệ quy là kỹ thuật hàm tự gọi lại chính nó trong lập trình Python"] * 12)
+
+    async with async_session_factory() as session:
+        # Add segments to lesson_paid (>= 100 words) and short segment to lesson_trial (< 100 words)
+        t_paid = (
+            await session.execute(
+                select(Transcript).where(Transcript.lesson_id == fx["lesson_paid_id"])
+            )
+        ).scalar_one()
+        t_trial = (
+            await session.execute(
+                select(Transcript).where(Transcript.lesson_id == fx["lesson_trial_id"])
+            )
+        ).scalar_one()
+        lesson_paid = (
+            await session.execute(select(Lesson).where(Lesson.id == fx["lesson_paid_id"]))
+        ).scalar_one()
+
+        session.add_all(
+            [
+                TranscriptSegment(
+                    id=uuid4(),
+                    transcript_id=t_paid.id,
+                    segment_index=0,
+                    start_time=0.0,
+                    end_time=45.0,
+                    text=long_text_part,
+                ),
+                TranscriptSegment(
+                    id=uuid4(),
+                    transcript_id=t_paid.id,
+                    segment_index=1,
+                    start_time=45.0,
+                    end_time=90.0,
+                    text=long_text_part,
+                ),
+                TranscriptSegment(
+                    id=uuid4(),
+                    transcript_id=t_trial.id,
+                    segment_index=0,
+                    start_time=0.0,
+                    end_time=15.0,
+                    text="Bài giới thiệu ngắn.",
+                ),
+            ]
+        )
+        await session.commit()
+        chapter_id = lesson_paid.chapter_id
+
+    summary_json = (
+        '{"summary": "- Định nghĩa đệ quy [00:00]\\n- Điều kiện dừng [00:45]", '
+        '"key_timestamps": [{"label": "Khái niệm đệ quy", "start_time": 0.0, "end_time": 45.0}, '
+        '{"label": "Điều kiện dừng", "start_time": 45.0, "end_time": 90.0}]}'
+    )
+    llm_stub = _StubLLMAdapter(response_text=summary_json)
+    summary_service = AISummaryService(llm_adapter=llm_stub)
+    app.dependency_overrides[get_ai_summary_service] = lambda: summary_service
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            # 1. Transcript < 100 words -> 400 TRANSCRIPT_TOO_SHORT
+            short_res = await ac.post(
+                f"/api/lessons/{fx['lesson_trial_id']}/summarize",
+                headers={"Authorization": f"Bearer {fx['outsider_token']}"},
+                json={"scope": "full"},
+            )
+            assert short_res.status_code == 400
+            assert short_res.json()["error"]["code"] == "TRANSCRIPT_TOO_SHORT"
+
+            # 2. Missing chapter_id when scope=chapter -> 400 VALIDATION_ERROR
+            missing_ch = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/summarize",
+                headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                json={"scope": "chapter"},
+            )
+            assert missing_ch.status_code == 400
+            assert missing_ch.json()["error"]["code"] == "VALIDATION_ERROR"
+
+            # 3. Unknown chapter_id -> 404 NOT_FOUND
+            unknown_ch = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/summarize",
+                headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                json={"scope": "chapter", "chapter_id": str(uuid4())},
+            )
+            assert unknown_ch.status_code == 404
+            assert unknown_ch.json()["error"]["code"] == "NOT_FOUND"
+
+            # 4. First full summary -> 200 ApiResponse, is_cached=False, remaining=9/10
+            res1 = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/summarize",
+                headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                json={"scope": "full"},
+            )
+            assert res1.status_code == 200, res1.text
+            body1 = res1.json()
+            assert body1["message"] == "OK"
+            data1 = body1["data"]
+            assert data1["is_cached"] is False
+            assert "Định nghĩa đệ quy" in data1["summary"]
+            assert len(data1["key_timestamps"]) == 2
+            assert data1["summaries_remaining"] == 9
+            assert data1["daily_limit"] == 10
+            assert res1.headers["X-AI-Summary-Remaining"] == "9"
+            assert res1.headers["X-AI-Summary-Daily-Limit"] == "10"
+
+            # 5. Second call without force_regenerate -> is_cached=True, quota unchanged (still 9)
+            res2 = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/summarize",
+                headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                json={},
+            )
+            assert res2.status_code == 200
+            data2 = res2.json()["data"]
+            assert data2["is_cached"] is True
+            assert data2["summaries_remaining"] == 9
+
+            # 6. Chapter summary succeeds and deducts 1 quota (remaining=8)
+            ch_res = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/summarize",
+                headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                json={"scope": "chapter", "chapter_id": str(chapter_id)},
+            )
+            assert ch_res.status_code == 200, ch_res.text
+            assert ch_res.json()["data"]["is_cached"] is False
+            assert ch_res.json()["data"]["summaries_remaining"] == 8
+
+            # 7. LLM timeout & provider error -> 504 AI_TIMEOUT / 502 AI_PROVIDER_ERROR, do NOT deduct quota
+            ai_rate_limiter.reset()
+            timeout_service = AISummaryService(
+                llm_adapter=_StubLLMAdapter(error=LLMTimeoutError("Summary timeout"))
+            )
+            app.dependency_overrides[get_ai_summary_service] = lambda: timeout_service
+            timeout_res = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/summarize",
+                headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                json={"scope": "full", "force_regenerate": True},
+            )
+            assert timeout_res.status_code == 504
+            assert timeout_res.json()["error"]["code"] == "AI_TIMEOUT"
+
+            provider_service = AISummaryService(
+                llm_adapter=_StubLLMAdapter(error=LLMProviderError("Provider down", status_code=502))
+            )
+            app.dependency_overrides[get_ai_summary_service] = lambda: provider_service
+            provider_res = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/summarize",
+                headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                json={"scope": "full", "force_regenerate": True},
+            )
+            assert provider_res.status_code == 502
+            assert provider_res.json()["error"]["code"] == "AI_PROVIDER_ERROR"
+
+            # 8. Exhaust remaining 8 summary calls -> 11th generation returns 429 AI_QUOTA_EXCEEDED
+            app.dependency_overrides[get_ai_summary_service] = lambda: summary_service
+            for expected_rem in range(7, -1, -1):
+                ai_rate_limiter.reset()
+                regen = await ac.post(
+                    f"/api/lessons/{fx['lesson_paid_id']}/summarize",
+                    headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                    json={"scope": "full", "force_regenerate": True},
+                )
+                assert regen.status_code == 200
+                assert regen.json()["data"]["summaries_remaining"] == expected_rem
+
+            ai_rate_limiter.reset()
+            quota_res = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/summarize",
+                headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                json={"scope": "full", "force_regenerate": True},
+            )
+            assert quota_res.status_code == 429
+            assert quota_res.json()["error"]["code"] == "AI_QUOTA_EXCEEDED"
+            assert quota_res.headers["X-AI-Summary-Remaining"] == "0"
+    finally:
+        app.dependency_overrides.clear()

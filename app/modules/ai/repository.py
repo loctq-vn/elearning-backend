@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -19,11 +19,15 @@ from app.core.config import settings
 from app.db.models.schema import (
     AIFeedback,
     AIQALog,
+    AISummary,
+    Chapter,
     ChunkEmbedding,
     Course,
+    CourseStatus,
     Enrollment,
     Lesson,
     LessonChunk,
+    SummaryScope,
     SystemSetting,
     Transcript,
     TranscriptSegment,
@@ -44,6 +48,7 @@ DEFAULT_RETRIEVAL_SIMILARITY_THRESHOLD = 0.72
 DEFAULT_RETRIEVAL_TIME_WINDOW_SECONDS = 120
 DEFAULT_RETRIEVAL_TIME_WEIGHT = 0.05
 DEFAULT_AI_QA_DAILY_LIMIT = 50
+DEFAULT_AI_SUMMARY_DAILY_LIMIT = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +67,7 @@ class AIRuntimeConfig:
     retrieval_time_window_seconds: int = DEFAULT_RETRIEVAL_TIME_WINDOW_SECONDS
     retrieval_time_weight: float = DEFAULT_RETRIEVAL_TIME_WEIGHT
     ai_qa_daily_limit: int = DEFAULT_AI_QA_DAILY_LIMIT
+    ai_summary_daily_limit: int = DEFAULT_AI_SUMMARY_DAILY_LIMIT
     llm_primary_model: str = settings.ai_primary_model
     llm_fallback_model: str = settings.ai_fallback_model
 
@@ -103,10 +109,12 @@ class VectorSearchMatch:
 
 @dataclass(frozen=True, slots=True)
 class LessonQAContext:
-    """Lesson ownership, enrollment, and video readiness context for AI Q&A."""
+    """Lesson ownership, course publish status, enrollment, and video readiness context."""
 
     lesson_id: UUID
     course_id: UUID
+    chapter_id: UUID
+    course_status: CourseStatus
     lesson_title: str
     is_trial_allowed: bool
     is_enrolled: bool
@@ -185,6 +193,7 @@ class AIRepository:
             "retrieval_time_window_seconds",
             "retrieval_time_weight",
             "ai_qa_daily_limit",
+            "ai_summary_daily_limit",
             "llm_primary_model",
             "llm_fallback_model",
         )
@@ -239,6 +248,12 @@ class AIRepository:
             ai_qa_daily_limit=max(
                 1,
                 _coerce_int(values.get("ai_qa_daily_limit"), DEFAULT_AI_QA_DAILY_LIMIT),
+            ),
+            ai_summary_daily_limit=max(
+                1,
+                _coerce_int(
+                    values.get("ai_summary_daily_limit"), DEFAULT_AI_SUMMARY_DAILY_LIMIT
+                ),
             ),
             llm_primary_model=_coerce_str(
                 values.get("llm_primary_model"), settings.ai_primary_model
@@ -569,11 +584,13 @@ class AIRepository:
         lesson_id: UUID,
         user_id: UUID,
     ) -> LessonQAContext | None:
-        """Load lesson metadata, video status, and enrollment flag for one user."""
+        """Load lesson metadata, course status, video status, and enrollment flag for one user."""
         stmt = (
             select(
                 Lesson.id,
                 Lesson.course_id,
+                Lesson.chapter_id,
+                Course.status.label("course_status"),
                 Lesson.title,
                 Lesson.is_trial_allowed,
                 Video.overall_status,
@@ -596,6 +613,8 @@ class AIRepository:
         return LessonQAContext(
             lesson_id=row.id,
             course_id=row.course_id,
+            chapter_id=row.chapter_id,
+            course_status=row.course_status,
             lesson_title=row.title,
             is_trial_allowed=bool(row.is_trial_allowed),
             is_enrolled=row.enrollment_id is not None,
@@ -683,8 +702,9 @@ class AIRepository:
         lesson_id: UUID,
         offset: int = 0,
         limit: int = 25,
+        order: Literal["asc", "desc"] = "desc",
     ) -> tuple[list[AIQALog], int]:
-        """Fetch paginated completed Q&A logs for one user and lesson in chronological order."""
+        """Fetch paginated completed Q&A logs for one user and lesson."""
         filters = (
             AIQALog.user_id == user_id,
             AIQALog.lesson_id == lesson_id,
@@ -695,10 +715,15 @@ class AIRepository:
         if total == 0 or limit <= 0:
             return [], total
 
+        order_clauses = (
+            (AIQALog.created_at.desc(), AIQALog.id.desc())
+            if order == "desc"
+            else (AIQALog.created_at.asc(), AIQALog.id.asc())
+        )
         rows_stmt = (
             select(AIQALog)
             .where(*filters)
-            .order_by(AIQALog.created_at.asc(), AIQALog.id.asc())
+            .order_by(*order_clauses)
             .offset(max(0, offset))
             .limit(limit)
         )
@@ -748,5 +773,126 @@ class AIRepository:
         if record is None:
             return None
         record.feedback = feedback
+        await self.db.flush()
+        return record
+
+    async def get_chapter_in_course(
+        self,
+        *,
+        chapter_id: UUID,
+        course_id: UUID,
+    ) -> Chapter | None:
+        """Verify that ``chapter_id`` exists within ``course_id``."""
+        stmt = select(Chapter).where(
+            Chapter.id == chapter_id,
+            Chapter.course_id == course_id,
+        )
+        return (await self.db.execute(stmt)).scalar_one_or_none()
+
+    async def get_lesson_transcript_for_summary(
+        self,
+        lesson_id: UUID,
+    ) -> tuple[int, list[TranscriptSegment]]:
+        """Load transcript version and ordered segments for one lesson."""
+        transcript_stmt = select(Transcript).where(Transcript.lesson_id == lesson_id)
+        transcript = (await self.db.execute(transcript_stmt)).scalar_one_or_none()
+        if transcript is None:
+            return 1, []
+        seg_stmt = (
+            select(TranscriptSegment)
+            .where(TranscriptSegment.transcript_id == transcript.id)
+            .order_by(TranscriptSegment.segment_index.asc(), TranscriptSegment.start_time.asc())
+        )
+        segments = list((await self.db.execute(seg_stmt)).scalars().all())
+        return transcript.version, segments
+
+    async def get_chapter_transcript_for_summary(
+        self,
+        chapter_id: UUID,
+    ) -> tuple[int, list[TranscriptSegment]]:
+        """Load combined transcript version and ordered segments across lessons in a chapter."""
+        stmt = (
+            select(Lesson.id, Transcript.id, Transcript.version)
+            .join(Transcript, Transcript.lesson_id == Lesson.id)
+            .where(Lesson.chapter_id == chapter_id)
+            .order_by(Lesson.order_index.asc())
+        )
+        rows = (await self.db.execute(stmt)).all()
+        if not rows:
+            return 1, []
+
+        combined_version = sum(int(version) for _, _, version in rows)
+        transcript_order = {t_id: idx for idx, (_, t_id, _) in enumerate(rows)}
+        seg_stmt = (
+            select(TranscriptSegment)
+            .where(TranscriptSegment.transcript_id.in_(list(transcript_order.keys())))
+            .order_by(TranscriptSegment.segment_index.asc(), TranscriptSegment.start_time.asc())
+        )
+        segments = list((await self.db.execute(seg_stmt)).scalars().all())
+        segments.sort(key=lambda s: (transcript_order[s.transcript_id], s.segment_index, s.start_time))
+        return max(1, combined_version), segments
+
+    async def get_cached_summary(
+        self,
+        *,
+        lesson_id: UUID,
+        scope: SummaryScope,
+        chapter_id: UUID | None,
+        transcript_version: int,
+    ) -> AISummary | None:
+        """Fetch cached summary matching lesson, scope, optional chapter, and transcript version."""
+        filters = [
+            AISummary.lesson_id == lesson_id,
+            AISummary.scope == scope,
+            AISummary.transcript_version == transcript_version,
+            AISummary.chapter_id.is_(None)
+            if chapter_id is None
+            else AISummary.chapter_id == chapter_id,
+        ]
+        stmt = (
+            select(AISummary)
+            .where(*filters)
+            .order_by(AISummary.created_at.desc())
+            .limit(1)
+        )
+        return (await self.db.execute(stmt)).scalars().first()
+
+    async def upsert_summary(
+        self,
+        *,
+        lesson_id: UUID,
+        scope: SummaryScope,
+        chapter_id: UUID | None,
+        content: str,
+        model: str | None,
+        transcript_version: int,
+        created_at: datetime | None = None,
+    ) -> AISummary:
+        """Create or update cached summary for ``(lesson_id, scope, chapter_id, transcript_version)``."""
+        now = created_at or datetime.now(timezone.utc)
+        existing = await self.get_cached_summary(
+            lesson_id=lesson_id,
+            scope=scope,
+            chapter_id=chapter_id,
+            transcript_version=transcript_version,
+        )
+        if existing is not None:
+            existing.content = content
+            existing.model = model
+            existing.created_at = now
+            await self.db.flush()
+            return existing
+
+        record = AISummary(
+            id=uuid4(),
+            lesson_id=lesson_id,
+            scope=scope,
+            chapter_id=chapter_id,
+            content=content,
+            model=model,
+            transcript_version=transcript_version,
+            created_at=now,
+        )
+        self.db.add(record)
         await self.db.flush()
         return record

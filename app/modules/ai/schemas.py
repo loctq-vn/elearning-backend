@@ -1,4 +1,4 @@
-"""AI request, response, and retrieval schemas (Spec 08 §4.1–4.4, Spec 11 §8, §10.1)."""
+"""AI request, response, and retrieval schemas (Spec 08 §4.1–4.4, §5.1; Spec 11 §8, §10.1–10.2)."""
 
 from __future__ import annotations
 
@@ -58,14 +58,17 @@ class ChatMessageOut(BaseModel):
     role: Literal["user", "ai"]
     content: str
     sources: list[AISourceOut] | None = None
+    is_out_of_scope: bool | None = None
     created_at: datetime
 
 
 class ChatHistoryResponse(BaseModel):
-    """Paginated lesson AI chat history ordered chronologically (Spec 08 §4.2)."""
+    """Paginated lesson AI chat history + current daily Q&A quota (Spec 08 §4.2)."""
 
     data: list[ChatMessageOut]
     total: int = Field(ge=0)
+    questions_remaining: int = Field(ge=0)
+    daily_limit: int = Field(ge=1)
 
 
 class SuggestedQuestionsResponse(BaseModel):
@@ -88,3 +91,30 @@ class AIFeedbackResponse(BaseModel):
     message_id: UUID
     feedback: Literal["up", "down"]
     message: str = "Cảm ơn phản hồi của bạn."
+
+
+class KeyTimestampOut(BaseModel):
+    """Highlighted timestamp segment inside an AI lesson/chapter summary (Spec 08 §5.1)."""
+
+    label: str
+    start_time: float = Field(ge=0.0)
+    end_time: float = Field(ge=0.0)
+
+
+class SummarizeRequest(BaseModel):
+    """Payload for requesting a lesson or chapter AI summary (Spec 08 §5.1)."""
+
+    scope: Literal["full", "chapter"] = "full"
+    chapter_id: UUID | None = None
+    force_regenerate: bool = False
+
+
+class SummarizeResponse(BaseModel):
+    """AI summary payload with key timestamps, cache status, and daily quota (Spec 08 §5.1)."""
+
+    summary: str
+    key_timestamps: list[KeyTimestampOut]
+    is_cached: bool
+    generated_at: datetime
+    summaries_remaining: int = Field(ge=0)
+    daily_limit: int = Field(ge=1)

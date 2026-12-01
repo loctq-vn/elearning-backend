@@ -49,7 +49,13 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-AI-Questions-Remaining", "X-AI-Daily-Limit"],
+    expose_headers=[
+        "X-AI-Questions-Remaining",
+        "X-AI-Daily-Limit",
+        "X-AI-Summary-Remaining",
+        "X-AI-Summary-Daily-Limit",
+        "Retry-After",
+    ],
 )
 
 app.add_exception_handler(AppError, app_error_handler)
