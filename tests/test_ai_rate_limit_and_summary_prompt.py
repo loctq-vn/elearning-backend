@@ -85,3 +85,24 @@ def test_summary_prompt_word_count_and_output_parsing() -> None:
     fallback = parse_summary_output("- Ý chính markdown", segments=segs)
     assert fallback.summary == "- Ý chính markdown"
     assert len(fallback.key_timestamps) >= 1
+
+
+def test_summary_prompt_uniformly_samples_very_long_transcripts() -> None:
+    # Build > 90,000 chars of segments so sampling must preserve start and end.
+    segs = [
+        _Seg(
+            text=f"Mục số {i:04d}: " + ("nội dung bài giảng dài " * 12),
+            start_time=float(i * 10),
+            end_time=float((i + 1) * 10),
+        )
+        for i in range(450)
+    ]
+    bundle = build_summary_prompt(
+        lesson_title="Bài giảng dài 75 phút",
+        scope="full",
+        chapter_title=None,
+        segments=segs,
+    )
+    assert "Mục số 0000:" in bundle.user_prompt
+    assert "Mục số 0449:" in bundle.user_prompt
+    assert len(bundle.user_prompt) <= 95_000

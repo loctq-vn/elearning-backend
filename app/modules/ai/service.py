@@ -38,7 +38,6 @@ from app.adapters.ai.prompts import (
 )
 from app.adapters.ai.prompts.summarize import MIN_SUMMARY_TRANSCRIPT_WORDS
 from app.core.errors import AppError
-from app.core.rate_limit import DailyQuotaTracker, summary_quota_tracker
 from app.db.models.schema import (
     AIFeedback,
     AIQALog,
@@ -997,18 +996,16 @@ def _raise_summary_quota_exceeded(*, daily_limit: int, reset_at: datetime) -> No
 
 
 class AISummaryService:
-    """Orchestrates lesson/chapter transcript validation, summary caching, quota, and LLM calls."""
+    """Orchestrates lesson/chapter transcript validation, summary caching, durable quota, and LLM calls."""
 
     def __init__(
         self,
         *,
         session_factory: async_sessionmaker[AsyncSession] = async_session_factory,
         llm_adapter: LLMProvider | None = None,
-        quota_tracker: DailyQuotaTracker = summary_quota_tracker,
     ) -> None:
         self.session_factory = session_factory
         self.llm_adapter = llm_adapter or create_llm_adapter()
-        self.quota_tracker = quota_tracker
 
     async def summarize_lesson(
         self,
@@ -1028,12 +1025,12 @@ class AISummaryService:
                 details={"chapter_id": ["Field required when scope is 'chapter'"]},
             )
 
-        day_start_utc, _, next_midnight_local = local_day_bounds_utc(now=now)
-        day_key = day_start_utc.date().isoformat()
+        started_at = time.monotonic()
+        day_start_utc, day_end_utc, next_midnight_local = local_day_bounds_utc(now=now)
         db_scope = SummaryScope.CHAPTER if payload.scope == "chapter" else SummaryScope.LESSON
         target_chapter_id = payload.chapter_id if payload.scope == "chapter" else None
 
-        # Phase 1: Access control, transcript check, cache lookup, and daily quota check.
+        # Phase 1: Access control, transcript check, cache lookup, and durable daily quota check.
         async with self.session_factory() as session:
             ai_repo = AIRepository(session)
             runtime_cfg = await ai_repo.get_runtime_config()
@@ -1055,6 +1052,19 @@ class AISummaryService:
                         code="NOT_FOUND",
                         message="Không tìm thấy chương học yêu cầu.",
                     )
+                if (
+                    user_role != UserRole.ADMIN
+                    and not lesson_ctx.is_enrolled
+                    and (
+                        target_chapter_id != lesson_ctx.chapter_id
+                        or await ai_repo.chapter_has_non_trial_lessons(target_chapter_id)
+                    )
+                ):
+                    raise AppError(
+                        status_code=403,
+                        code="NOT_ENROLLED",
+                        message="Vui lòng mua khóa học để tóm tắt toàn bộ chương học.",
+                    )
                 chapter_title = chapter.title
                 transcript_version, segments = await ai_repo.get_chapter_transcript_for_summary(
                     target_chapter_id
@@ -1071,7 +1081,11 @@ class AISummaryService:
                     message="Nội dung bài giảng quá ngắn để tóm tắt.",
                 )
 
-            used_today = self.quota_tracker.get_used((user_id, day_key))
+            used_today = await ai_repo.count_daily_summary_usage(
+                user_id=user_id,
+                day_start_utc=day_start_utc,
+                day_end_utc=day_end_utc,
+            )
             cached = await ai_repo.get_cached_summary(
                 lesson_id=lesson_id,
                 scope=db_scope,
@@ -1132,10 +1146,22 @@ class AISummaryService:
             for item in parsed.key_timestamps
         ]
         serialized = _serialize_summary_content(parsed.summary, key_timestamps)
+        elapsed_ms = max(0, round((time.monotonic() - started_at) * 1000))
 
-        # Phase 3: Persist summary cache and deduct daily summary quota.
+        # Phase 3: Re-verify quota, atomically persist summary cache, and record usage log.
         async with self.session_factory() as session:
             ai_repo = AIRepository(session)
+            current_used = await ai_repo.count_daily_summary_usage(
+                user_id=user_id,
+                day_start_utc=day_start_utc,
+                day_end_utc=day_end_utc,
+            )
+            if current_used >= runtime_cfg.ai_summary_daily_limit:
+                _raise_summary_quota_exceeded(
+                    daily_limit=runtime_cfg.ai_summary_daily_limit,
+                    reset_at=next_midnight_local,
+                )
+
             saved = await ai_repo.upsert_summary(
                 lesson_id=lesson_id,
                 scope=db_scope,
@@ -1145,10 +1171,20 @@ class AISummaryService:
                 transcript_version=transcript_version,
                 created_at=now,
             )
+            await ai_repo.create_summary_log(
+                user_id=user_id,
+                lesson_id=lesson_id,
+                scope=db_scope,
+                chapter_id=target_chapter_id,
+                summary_id=saved.id,
+                is_cached=False,
+                model=llm_result.model,
+                response_time_ms=elapsed_ms,
+                created_at=now,
+            )
             await session.commit()
 
-        new_used = self.quota_tracker.increment((user_id, day_key))
-        summaries_remaining = max(0, runtime_cfg.ai_summary_daily_limit - new_used)
+        summaries_remaining = max(0, runtime_cfg.ai_summary_daily_limit - (current_used + 1))
         logger.info(
             "AI Summary completed user=%s lesson=%s scope=%s model=%s latency_ms=%d remaining=%d",
             user_id,

@@ -7,8 +7,8 @@ from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Query, Response, status
 
-from app.core.rate_limit import enforce_ai_rate_limit
-from app.core.schemas import ApiResponse
+from app.core.rate_limit import enforce_ai_rate_limit_db
+from app.core.schemas import ApiResponse, ErrorResponse
 from app.core.security import get_current_active_user
 from app.db.models.schema import User
 from app.modules.ai.schemas import (
@@ -25,6 +25,35 @@ from app.modules.ai.service import AIQAService, AISummaryService
 
 router = APIRouter(tags=["ai"])
 
+_COMMON_AI_ACCESS_ERRORS: dict[int | str, dict[str, object]] = {
+    401: {"model": ErrorResponse, "description": "Thiếu hoặc token hết hạn (`UNAUTHORIZED` / `TOKEN_EXPIRED`)"},
+    403: {"model": ErrorResponse, "description": "Chưa ghi danh khóa học hoặc tài khoản bị khóa (`NOT_ENROLLED` / `FORBIDDEN`)"},
+    404: {"model": ErrorResponse, "description": "Không tìm thấy bài giảng hoặc khóa học chưa xuất bản (`NOT_FOUND`)"},
+}
+
+_QA_QUOTA_HEADERS = {
+    "X-AI-Questions-Remaining": {"description": "Số lượt hỏi AI còn lại trong ngày", "schema": {"type": "integer"}},
+    "X-AI-Daily-Limit": {"description": "Hạn mức hỏi AI mỗi ngày", "schema": {"type": "integer"}},
+}
+
+_SUMMARY_QUOTA_HEADERS = {
+    "X-AI-Summary-Remaining": {"description": "Số lượt tóm tắt AI còn lại trong ngày", "schema": {"type": "integer"}},
+    "X-AI-Summary-Daily-Limit": {"description": "Hạn mức tóm tắt AI mỗi ngày", "schema": {"type": "integer"}},
+}
+
+_RATE_LIMIT_AND_PROVIDER_ERRORS: dict[int | str, dict[str, object]] = {
+    422: {"model": ErrorResponse, "description": "Video bài giảng chưa xử lý xong (`VIDEO_NOT_READY`)"},
+    429: {
+        "model": ErrorResponse,
+        "description": "Hết hạn mức ngày (`AI_QUOTA_EXCEEDED`) hoặc vượt tần suất 10 req/phút (`RATE_LIMITED` kèm `Retry-After`)",
+        "headers": {
+            "Retry-After": {"description": "Số giây cần chờ trước khi thử lại (khi gặp RATE_LIMITED)", "schema": {"type": "integer"}},
+        },
+    },
+    502: {"model": ErrorResponse, "description": "Mô hình AI hoặc Embedding lỗi (`AI_PROVIDER_ERROR`)"},
+    504: {"model": ErrorResponse, "description": "AI xử lý quá thời gian 60s (`AI_TIMEOUT`)"},
+}
+
 
 def get_ai_qa_service() -> AIQAService:
     """Provide the AI Q&A orchestration service (overridable in tests)."""
@@ -36,17 +65,17 @@ def get_ai_summary_service() -> AISummaryService:
     return AISummaryService()
 
 
-def _enforce_ai_ask_rate_limit(
+async def _enforce_ai_ask_rate_limit(
     current_user: User = Depends(get_current_active_user),
 ) -> User:
-    enforce_ai_rate_limit(user_id=current_user.id, action="ai_ask")
+    await enforce_ai_rate_limit_db(user_id=current_user.id, action="ai_ask")
     return current_user
 
 
-def _enforce_ai_summary_rate_limit(
+async def _enforce_ai_summary_rate_limit(
     current_user: User = Depends(get_current_active_user),
 ) -> User:
-    enforce_ai_rate_limit(user_id=current_user.id, action="ai_summarize")
+    await enforce_ai_rate_limit_db(user_id=current_user.id, action="ai_summarize")
     return current_user
 
 
@@ -55,6 +84,12 @@ def _enforce_ai_summary_rate_limit(
     response_model=ApiResponse[AskAIResponse],
     status_code=status.HTTP_200_OK,
     summary="Học viên gửi câu hỏi cho AI Trợ giảng theo bài giảng (Contract 08 §4.1)",
+    responses={
+        200: {"description": "Câu trả lời AI kèm nguồn trích dẫn (hoặc is_out_of_scope=true)", "headers": _QA_QUOTA_HEADERS},
+        400: {"model": ErrorResponse, "description": "Câu hỏi < 5 ký tự (`QUESTION_TOO_SHORT`) hoặc > 500 ký tự (`VALIDATION_ERROR`)"},
+        **_COMMON_AI_ACCESS_ERRORS,
+        **_RATE_LIMIT_AND_PROVIDER_ERRORS,
+    },
 )
 async def ask_ai(
     lesson_id: UUID,
@@ -81,6 +116,11 @@ async def ask_ai(
     response_model_exclude_none=True,
     status_code=status.HTTP_200_OK,
     summary="Lấy lịch sử chat AI theo bài giảng (Contract 08 §4.2)",
+    responses={
+        200: {"description": "Lịch sử tin nhắn AI/User và hạn mức Q&A còn lại", "headers": _QA_QUOTA_HEADERS},
+        400: {"model": ErrorResponse, "description": "Tham số phân trang hoặc sắp xếp không hợp lệ (`VALIDATION_ERROR`)"},
+        **_COMMON_AI_ACCESS_ERRORS,
+    },
 )
 async def get_chat_history(
     lesson_id: UUID,
@@ -113,6 +153,10 @@ async def get_chat_history(
     response_model=SuggestedQuestionsResponse,
     status_code=status.HTTP_200_OK,
     summary="Lấy danh sách câu hỏi gợi ý cho bài giảng (Contract 08 §4.3)",
+    responses={
+        200: {"description": "3–4 câu hỏi gợi ý bám sát nội dung bài giảng"},
+        **_COMMON_AI_ACCESS_ERRORS,
+    },
 )
 async def get_suggested_questions(
     lesson_id: UUID,
@@ -132,6 +176,12 @@ async def get_suggested_questions(
     response_model=AIFeedbackResponse,
     status_code=status.HTTP_200_OK,
     summary="Gửi phản hồi 👍/👎 cho câu trả lời AI (Contract 08 §4.4)",
+    responses={
+        200: {"description": "Xác nhận đã ghi nhận phản hồi chất lượng câu trả lời AI"},
+        400: {"model": ErrorResponse, "description": "Giá trị feedback không hợp lệ (`VALIDATION_ERROR`)"},
+        401: {"model": ErrorResponse, "description": "Thiếu hoặc token hết hạn (`UNAUTHORIZED` / `TOKEN_EXPIRED`)"},
+        404: {"model": ErrorResponse, "description": "Tin nhắn AI không tồn tại hoặc không thuộc học viên hiện tại (`NOT_FOUND`)"},
+    },
 )
 async def submit_ai_feedback(
     message_id: UUID,
@@ -152,6 +202,12 @@ async def submit_ai_feedback(
     response_model=ApiResponse[SummarizeResponse],
     status_code=status.HTTP_200_OK,
     summary="Yêu cầu AI tóm tắt bài giảng hoặc chương học (Contract 08 §5.1)",
+    responses={
+        200: {"description": "Bản tóm tắt Markdown kèm key_timestamps, trạng thái cache và hạn mức ngày", "headers": _SUMMARY_QUOTA_HEADERS},
+        400: {"model": ErrorResponse, "description": "Transcript < 100 từ (`TRANSCRIPT_TOO_SHORT`) hoặc thiếu chapter_id khi scope='chapter' (`VALIDATION_ERROR`)"},
+        **_COMMON_AI_ACCESS_ERRORS,
+        **_RATE_LIMIT_AND_PROVIDER_ERRORS,
+    },
 )
 async def summarize_lesson(
     lesson_id: UUID,

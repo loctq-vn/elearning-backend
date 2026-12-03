@@ -600,7 +600,17 @@ class AIQALog(Base):
 
 class AISummary(Base):
     __tablename__ = "ai_summaries"
-    __table_args__ = (UniqueConstraint("lesson_id", "scope", "chapter_id", "transcript_version", name="uq_ai_summaries_scope_version"),)
+    __table_args__ = (
+        UniqueConstraint("lesson_id", "scope", "chapter_id", "transcript_version", name="uq_ai_summaries_scope_version"),
+        Index(
+            "uq_ai_summaries_lesson_scope_version_no_chapter",
+            "lesson_id",
+            "scope",
+            "transcript_version",
+            unique=True,
+            postgresql_where=sql_text("chapter_id IS NULL"),
+        ),
+    )
 
     id: Mapped[UUIDPrimaryKey]
     lesson_id: Mapped[UUID] = mapped_column(ForeignKey("lessons.id", ondelete="CASCADE"), nullable=False)
@@ -609,6 +619,31 @@ class AISummary(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     model: Mapped[str | None] = mapped_column(String(50))
     transcript_version: Mapped[int] = mapped_column(Integer, server_default=sql_text("1"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class AISummaryLog(Base):
+    __tablename__ = "ai_summary_logs"
+    __table_args__ = (Index("ix_summary_logs_user_day", "user_id", "created_at"),)
+
+    id: Mapped[UUIDPrimaryKey]
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    lesson_id: Mapped[UUID] = mapped_column(ForeignKey("lessons.id", ondelete="CASCADE"), nullable=False)
+    scope: Mapped[SummaryScope] = mapped_column(enum_type(SummaryScope), nullable=False)
+    chapter_id: Mapped[UUID | None] = mapped_column(ForeignKey("chapters.id", ondelete="SET NULL"))
+    summary_id: Mapped[UUID | None] = mapped_column(ForeignKey("ai_summaries.id", ondelete="SET NULL"))
+    is_cached: Mapped[bool] = mapped_column(Boolean, server_default=sql_text("false"), nullable=False)
+    model: Mapped[str | None] = mapped_column(String(50))
+    response_time_ms: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class AIRateLimitEvent(Base):
+    __tablename__ = "ai_rate_limit_events"
+    __table_args__ = (Index("ix_ai_rate_limit_bucket_created", "bucket_key", "created_at"),)
+
+    id: Mapped[UUIDPrimaryKey]
+    bucket_key: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 

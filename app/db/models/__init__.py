@@ -3,7 +3,9 @@
 from app.db.models.base import Base
 from app.db.models.schema import (
     AIQALog,
+    AIRateLimitEvent,
     AISummary,
+    AISummaryLog,
     AttemptAnswer,
     Category,
     Chapter,
@@ -34,7 +36,9 @@ from app.db.models.schema import (
 
 __all__ = [
     "AIQALog",
+    "AIRateLimitEvent",
     "AISummary",
+    "AISummaryLog",
     "AttemptAnswer",
     "Base",
     "Category",

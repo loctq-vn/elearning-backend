@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,7 @@ from app.db.models.schema import (
     AIFeedback,
     AIQALog,
     AISummary,
+    AISummaryLog,
     Chapter,
     ChunkEmbedding,
     Course,
@@ -789,6 +791,18 @@ class AIRepository:
         )
         return (await self.db.execute(stmt)).scalar_one_or_none()
 
+    async def chapter_has_non_trial_lessons(self, chapter_id: UUID) -> bool:
+        """Return whether ``chapter_id`` contains any lesson requiring course enrollment."""
+        stmt = (
+            select(Lesson.id)
+            .where(
+                Lesson.chapter_id == chapter_id,
+                Lesson.is_trial_allowed.is_(False),
+            )
+            .limit(1)
+        )
+        return (await self.db.execute(stmt)).scalar_one_or_none() is not None
+
     async def get_lesson_transcript_for_summary(
         self,
         lesson_id: UUID,
@@ -810,18 +824,19 @@ class AIRepository:
         self,
         chapter_id: UUID,
     ) -> tuple[int, list[TranscriptSegment]]:
-        """Load combined transcript version and ordered segments across lessons in a chapter."""
+        """Load deterministic transcript version key and ordered segments across a chapter."""
         stmt = (
             select(Lesson.id, Transcript.id, Transcript.version)
             .join(Transcript, Transcript.lesson_id == Lesson.id)
             .where(Lesson.chapter_id == chapter_id)
-            .order_by(Lesson.order_index.asc())
+            .order_by(Lesson.order_index.asc(), Lesson.id.asc())
         )
         rows = (await self.db.execute(stmt)).all()
         if not rows:
             return 1, []
 
-        combined_version = sum(int(version) for _, _, version in rows)
+        version_fingerprint = "|".join(f"{l_id}:{int(ver)}" for l_id, _, ver in rows)
+        combined_version = max(1, zlib.crc32(version_fingerprint.encode("utf-8")) & 0x7FFFFFFF)
         transcript_order = {t_id: idx for idx, (_, t_id, _) in enumerate(rows)}
         seg_stmt = (
             select(TranscriptSegment)
@@ -830,7 +845,53 @@ class AIRepository:
         )
         segments = list((await self.db.execute(seg_stmt)).scalars().all())
         segments.sort(key=lambda s: (transcript_order[s.transcript_id], s.segment_index, s.start_time))
-        return max(1, combined_version), segments
+        return combined_version, segments
+
+    async def count_daily_summary_usage(
+        self,
+        *,
+        user_id: UUID,
+        day_start_utc: datetime,
+        day_end_utc: datetime,
+    ) -> int:
+        """Count non-cached AI summary generations for a user within one business day."""
+        stmt = select(func.count(AISummaryLog.id)).where(
+            AISummaryLog.user_id == user_id,
+            AISummaryLog.created_at >= day_start_utc,
+            AISummaryLog.created_at < day_end_utc,
+            AISummaryLog.is_cached.is_(False),
+        )
+        return int((await self.db.execute(stmt)).scalar_one() or 0)
+
+    async def create_summary_log(
+        self,
+        *,
+        user_id: UUID,
+        lesson_id: UUID,
+        scope: SummaryScope,
+        chapter_id: UUID | None,
+        summary_id: UUID | None,
+        is_cached: bool,
+        model: str | None,
+        response_time_ms: int | None,
+        created_at: datetime | None = None,
+    ) -> AISummaryLog:
+        """Persist one AI summary generation audit log entry for durable quota tracking."""
+        record = AISummaryLog(
+            id=uuid4(),
+            user_id=user_id,
+            lesson_id=lesson_id,
+            scope=scope,
+            chapter_id=chapter_id,
+            summary_id=summary_id,
+            is_cached=is_cached,
+            model=model,
+            response_time_ms=response_time_ms,
+            created_at=created_at or datetime.now(timezone.utc),
+        )
+        self.db.add(record)
+        await self.db.flush()
+        return record
 
     async def get_cached_summary(
         self,
@@ -868,22 +929,9 @@ class AIRepository:
         transcript_version: int,
         created_at: datetime | None = None,
     ) -> AISummary:
-        """Create or update cached summary for ``(lesson_id, scope, chapter_id, transcript_version)``."""
+        """Atomically create or update cached summary for ``(lesson_id, scope, chapter_id, transcript_version)``."""
         now = created_at or datetime.now(timezone.utc)
-        existing = await self.get_cached_summary(
-            lesson_id=lesson_id,
-            scope=scope,
-            chapter_id=chapter_id,
-            transcript_version=transcript_version,
-        )
-        if existing is not None:
-            existing.content = content
-            existing.model = model
-            existing.created_at = now
-            await self.db.flush()
-            return existing
-
-        record = AISummary(
+        insert_stmt = pg_insert(AISummary).values(
             id=uuid4(),
             lesson_id=lesson_id,
             scope=scope,
@@ -893,6 +941,23 @@ class AIRepository:
             transcript_version=transcript_version,
             created_at=now,
         )
-        self.db.add(record)
+        update_fields = {
+            "content": insert_stmt.excluded.content,
+            "model": insert_stmt.excluded.model,
+            "created_at": insert_stmt.excluded.created_at,
+        }
+        if chapter_id is None:
+            upsert_stmt = insert_stmt.on_conflict_do_update(
+                index_elements=["lesson_id", "scope", "transcript_version"],
+                index_where=AISummary.chapter_id.is_(None),
+                set_=update_fields,
+            ).returning(AISummary)
+        else:
+            upsert_stmt = insert_stmt.on_conflict_do_update(
+                constraint="uq_ai_summaries_scope_version",
+                set_=update_fields,
+            ).returning(AISummary)
+
+        row = (await self.db.execute(upsert_stmt)).scalar_one()
         await self.db.flush()
-        return record
+        return row

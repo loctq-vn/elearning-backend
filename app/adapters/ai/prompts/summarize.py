@@ -13,7 +13,7 @@ from app.adapters.ai.prompts.qa_rag import format_timestamp_label
 
 SUMMARY_PROMPT_VERSION = "summary_v1"
 MIN_SUMMARY_TRANSCRIPT_WORDS = 100
-_MAX_TRANSCRIPT_PROMPT_CHARS = 36_000
+_MAX_TRANSCRIPT_PROMPT_CHARS = 90_000
 _MAX_KEY_TIMESTAMPS = 8
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", flags=re.IGNORECASE | re.DOTALL)
@@ -100,7 +100,7 @@ def build_summary_prompt(
     if chapter_title and chapter_title.strip():
         meta_lines.append(f"- Chương: {chapter_title.strip()}")
 
-    transcript_lines: list[str] = []
+    all_lines: list[str] = []
     total_chars = 0
     for seg in segments:
         cleaned = " ".join(seg.text.strip().split())
@@ -112,10 +112,31 @@ def build_summary_prompt(
             f"[{format_timestamp_label(start_s)} ({start_s:.1f}s) - "
             f"{format_timestamp_label(end_s)} ({end_s:.1f}s)] {cleaned}"
         )
-        if total_chars + len(line) > _MAX_TRANSCRIPT_PROMPT_CHARS and transcript_lines:
-            break
-        transcript_lines.append(line)
+        all_lines.append(line)
         total_chars += len(line) + 1
+
+    if total_chars <= _MAX_TRANSCRIPT_PROMPT_CHARS or len(all_lines) <= 2:
+        transcript_lines = all_lines
+    else:
+        # Uniformly sample across the full timeline (keeping start & end) so long lectures keep their conclusion.
+        avg_len = max(1, total_chars // len(all_lines))
+        target_count = max(2, min(len(all_lines), _MAX_TRANSCRIPT_PROMPT_CHARS // avg_len))
+        sampled_indices: list[int] = []
+        seen_idx: set[int] = set()
+        for step_i in range(target_count):
+            idx = round(step_i * (len(all_lines) - 1) / (target_count - 1))
+            if idx not in seen_idx:
+                sampled_indices.append(idx)
+                seen_idx.add(idx)
+
+        transcript_lines = []
+        used_chars = 0
+        for idx in sampled_indices:
+            line = all_lines[idx]
+            if used_chars + len(line) + 1 > _MAX_TRANSCRIPT_PROMPT_CHARS and transcript_lines:
+                continue
+            transcript_lines.append(line)
+            used_chars += len(line) + 1
 
     user_prompt = (
         "<lesson_metadata>\n"

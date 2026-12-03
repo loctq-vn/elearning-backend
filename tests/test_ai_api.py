@@ -12,11 +12,13 @@ import pytest
 from sqlalchemy import select
 
 from app.adapters.ai.llm import LLMGenerateResult, LLMProviderError, LLMTimeoutError
-from app.core.rate_limit import ai_rate_limiter, summary_quota_tracker
+from app.core.rate_limit import clear_user_ai_rate_limits
 from app.core.security import create_access_token, get_password_hash
 from app.db.models.schema import (
     AIFeedback,
     AIQALog,
+    AISummary,
+    AISummaryLog,
     Category,
     Chapter,
     ChunkEmbedding,
@@ -39,12 +41,6 @@ from app.modules.ai.router import (
     get_ai_summary_service,
 )
 from app.modules.ai.service import AIQAService, AISummaryService
-
-
-@pytest.fixture(autouse=True)
-def _reset_rate_limit_and_summary_quota() -> None:
-    ai_rate_limiter.reset()
-    summary_quota_tracker.reset()
 
 
 def _unit_vec_at(dim_scores: dict[int, float], dim: int = 1536) -> list[float]:
@@ -694,13 +690,14 @@ async def test_ai_feedback_endpoint_and_ownership() -> None:
 
 @pytest.mark.asyncio
 async def test_openapi_exposes_all_e3_endpoints() -> None:
-    """Ensure OpenAPI schema registers all E3.01–E3.03 paths."""
+    """Ensure OpenAPI schema registers all E3/E4 AI paths, BearerAuth, headers, and errors."""
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as ac:
         resp = await ac.get("/openapi.json")
         assert resp.status_code == 200
-        paths = resp.json()["paths"]
+        schema = resp.json()
+        paths = schema["paths"]
         assert "/api/lessons/{lesson_id}/ask" in paths
         assert "post" in paths["/api/lessons/{lesson_id}/ask"]
         assert "/api/lessons/{lesson_id}/chat-history" in paths
@@ -711,6 +708,20 @@ async def test_openapi_exposes_all_e3_endpoints() -> None:
         assert "post" in paths["/api/ai-messages/{message_id}/feedback"]
         assert "/api/lessons/{lesson_id}/summarize" in paths
         assert "post" in paths["/api/lessons/{lesson_id}/summarize"]
+
+        ask_op = paths["/api/lessons/{lesson_id}/ask"]["post"]
+        assert ask_op["security"] == [{"BearerAuth": []}]
+        assert "X-AI-Questions-Remaining" in ask_op["responses"]["200"]["headers"]
+        assert "429" in ask_op["responses"]
+        assert "504" in ask_op["responses"]
+
+        sum_op = paths["/api/lessons/{lesson_id}/summarize"]["post"]
+        assert sum_op["security"] == [{"BearerAuth": []}]
+        assert "X-AI-Summary-Remaining" in sum_op["responses"]["200"]["headers"]
+        assert "X-AI-Summary-Daily-Limit" in sum_op["responses"]["200"]["headers"]
+        assert "429" in sum_op["responses"]
+        assert "502" in sum_op["responses"]
+        assert "504" in sum_op["responses"]
 
 
 @pytest.mark.asyncio
@@ -786,7 +797,7 @@ async def test_ai_unpublished_course_returns_404_and_rate_limit() -> None:
                 assert res.json()["error"]["code"] == "NOT_FOUND"
 
             # Trigger 429 RATE_LIMITED after 10 requests/minute on /ask
-            ai_rate_limiter.reset()
+            await clear_user_ai_rate_limits(user_id=fx["enrolled_id"], action="ai_ask")
             for _ in range(10):
                 ok = await ac.post(
                     f"/api/lessons/{fx['lesson_paid_id']}/ask",
@@ -899,6 +910,15 @@ async def test_summarize_endpoint_caching_validation_quota_and_errors() -> None:
             assert unknown_ch.status_code == 404
             assert unknown_ch.json()["error"]["code"] == "NOT_FOUND"
 
+            # 3b. Unenrolled student requesting chapter summary containing paid lessons -> 403 NOT_ENROLLED
+            outsider_ch = await ac.post(
+                f"/api/lessons/{fx['lesson_trial_id']}/summarize",
+                headers={"Authorization": f"Bearer {fx['outsider_token']}"},
+                json={"scope": "chapter", "chapter_id": str(chapter_id)},
+            )
+            assert outsider_ch.status_code == 403
+            assert outsider_ch.json()["error"]["code"] == "NOT_ENROLLED"
+
             # 4. First full summary -> 200 ApiResponse, is_cached=False, remaining=9/10
             res1 = await ac.post(
                 f"/api/lessons/{fx['lesson_paid_id']}/summarize",
@@ -917,7 +937,9 @@ async def test_summarize_endpoint_caching_validation_quota_and_errors() -> None:
             assert res1.headers["X-AI-Summary-Remaining"] == "9"
             assert res1.headers["X-AI-Summary-Daily-Limit"] == "10"
 
-            # 5. Second call without force_regenerate -> is_cached=True, quota unchanged (still 9)
+            # 5. Second call without force_regenerate (even on fresh service instance) -> is_cached=True, quota unchanged (9)
+            fresh_summary_service = AISummaryService(llm_adapter=llm_stub)
+            app.dependency_overrides[get_ai_summary_service] = lambda: fresh_summary_service
             res2 = await ac.post(
                 f"/api/lessons/{fx['lesson_paid_id']}/summarize",
                 headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
@@ -938,8 +960,46 @@ async def test_summarize_endpoint_caching_validation_quota_and_errors() -> None:
             assert ch_res.json()["data"]["is_cached"] is False
             assert ch_res.json()["data"]["summaries_remaining"] == 8
 
+            # 6b. Transcript version bump invalidates cache automatically without force_regenerate (remaining=7)
+            async with async_session_factory() as session:
+                t_row = (
+                    await session.execute(
+                        select(Transcript).where(Transcript.lesson_id == fx["lesson_paid_id"])
+                    )
+                ).scalar_one()
+                t_row.version = 2
+                await session.commit()
+
+            v2_res = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/summarize",
+                headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+                json={"scope": "full"},
+            )
+            assert v2_res.status_code == 200, v2_res.text
+            assert v2_res.json()["data"]["is_cached"] is False
+            assert v2_res.json()["data"]["summaries_remaining"] == 7
+
+            # Verify both transcript_version=1 and transcript_version=2 rows exist in ai_summaries
+            # and durable AISummaryLog recorded 3 non-cached generations
+            async with async_session_factory() as session:
+                cached_rows = (
+                    await session.execute(
+                        select(AISummary).where(AISummary.lesson_id == fx["lesson_paid_id"])
+                    )
+                ).scalars().all()
+                assert len(cached_rows) == 3
+                log_rows = (
+                    await session.execute(
+                        select(AISummaryLog).where(
+                            AISummaryLog.user_id == fx["enrolled_id"],
+                            AISummaryLog.is_cached.is_(False),
+                        )
+                    )
+                ).scalars().all()
+                assert len(log_rows) == 3
+
             # 7. LLM timeout & provider error -> 504 AI_TIMEOUT / 502 AI_PROVIDER_ERROR, do NOT deduct quota
-            ai_rate_limiter.reset()
+            await clear_user_ai_rate_limits(user_id=fx["enrolled_id"], action="ai_summarize")
             timeout_service = AISummaryService(
                 llm_adapter=_StubLLMAdapter(error=LLMTimeoutError("Summary timeout"))
             )
@@ -964,10 +1024,10 @@ async def test_summarize_endpoint_caching_validation_quota_and_errors() -> None:
             assert provider_res.status_code == 502
             assert provider_res.json()["error"]["code"] == "AI_PROVIDER_ERROR"
 
-            # 8. Exhaust remaining 8 summary calls -> 11th generation returns 429 AI_QUOTA_EXCEEDED
-            app.dependency_overrides[get_ai_summary_service] = lambda: summary_service
-            for expected_rem in range(7, -1, -1):
-                ai_rate_limiter.reset()
+            # 8. Exhaust remaining 7 summary calls -> 11th generation returns 429 AI_QUOTA_EXCEEDED
+            app.dependency_overrides[get_ai_summary_service] = lambda: AISummaryService(llm_adapter=llm_stub)
+            for expected_rem in range(6, -1, -1):
+                await clear_user_ai_rate_limits(user_id=fx["enrolled_id"], action="ai_summarize")
                 regen = await ac.post(
                     f"/api/lessons/{fx['lesson_paid_id']}/summarize",
                     headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
@@ -976,7 +1036,7 @@ async def test_summarize_endpoint_caching_validation_quota_and_errors() -> None:
                 assert regen.status_code == 200
                 assert regen.json()["data"]["summaries_remaining"] == expected_rem
 
-            ai_rate_limiter.reset()
+            await clear_user_ai_rate_limits(user_id=fx["enrolled_id"], action="ai_summarize")
             quota_res = await ac.post(
                 f"/api/lessons/{fx['lesson_paid_id']}/summarize",
                 headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
