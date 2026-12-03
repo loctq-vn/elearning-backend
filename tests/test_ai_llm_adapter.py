@@ -266,3 +266,30 @@ async def test_llm_adapter_both_fail_raises_typed_errors() -> None:
     with pytest.raises(LLMConfigurationError) as cfg_exc:
         await empty_adapter.generate_answer(system_prompt="s", user_prompt="u")
     assert cfg_exc.value.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_llm_adapter_fails_over_on_403_permission_denied() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers.get("x-goog-api-key", "")
+        calls.append(key)
+        if key == "key-unbilled":
+            return httpx.Response(403, text='{"error":{"status":"PERMISSION_DENIED"}}')
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "OK"}]}, "finishReason": "STOP"}]},
+        )
+
+    cfg = _isolated_settings(
+        gemini_api_key_1="key-unbilled",
+        gemini_api_key_2="key-valid",
+    )
+    adapter = GeminiLLMAdapter(
+        config=cfg,
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    res = await adapter.generate_answer(system_prompt="s", user_prompt="u")
+    assert res.text == "OK"
+    assert calls == ["key-unbilled", "key-valid"]

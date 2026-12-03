@@ -227,6 +227,30 @@ async def test_gemini_embedding_adapter_key_failover_and_normalization() -> None
         await empty_adapter.embed_query("test")
     assert cfg_exc.value.retryable is False
 
+    # 403 permission/billing error on key-1 rotates to key-2 without aborting
+    perm_calls: list[str] = []
+
+    def perm_handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers.get("x-goog-api-key", "")
+        perm_calls.append(key)
+        if key == "key-unbilled":
+            return httpx.Response(403, text='{"error":{"status":"PERMISSION_DENIED"}}')
+        return httpx.Response(200, json={"embedding": {"values": [0.0, 0.6, 0.8, 0.0]}})
+
+    perm_cfg = Settings(
+        _env_file=None,
+        embedding_dim=4,
+        gemini_api_key_1="key-unbilled",
+        gemini_api_key_2="key-valid",
+    )
+    perm_adapter = GeminiEmbeddingAdapter(
+        config=perm_cfg,
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(perm_handler)),
+    )
+    vec = await perm_adapter.embed_query("test 403 failover")
+    assert pytest.approx(vec, abs=1e-6) == [0.0, 0.6, 0.8, 0.0]
+    assert perm_calls == ["key-unbilled", "key-valid"]
+
 
 @pytest.mark.asyncio
 async def test_ai_repository_runtime_config_and_idempotent_upserts() -> None:

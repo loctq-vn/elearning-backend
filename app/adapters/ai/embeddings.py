@@ -240,13 +240,12 @@ class GeminiEmbeddingAdapter:
                     return data
                 raise EmbeddingError("Gemini Embedding API returned non-object JSON.", retryable=True)
 
-            is_quota_or_rate = response.status_code in {429, 503} or (
-                response.status_code == 403 and "quota" in response.text.lower()
-            )
-            if is_quota_or_rate:
+            is_key_failover = response.status_code in {401, 403, 429, 503}
+            if is_key_failover:
+                default_cd = 300.0 if response.status_code in {401, 403} and "quota" not in response.text.lower() else None
                 cooldown = self.key_pool.mark_rate_limited(
                     api_key,
-                    retry_after_seconds=_parse_retry_after(response),
+                    retry_after_seconds=_parse_retry_after(response) or default_cd,
                 )
                 logger.warning(
                     "Gemini key hit HTTP %d; placed in cooldown for %.0fs and failing over.",
@@ -254,7 +253,7 @@ class GeminiEmbeddingAdapter:
                     cooldown,
                 )
                 last_error = EmbeddingError(
-                    f"Gemini Embedding API rate/capacity limit (HTTP {response.status_code}): "
+                    f"Gemini Embedding API key/capacity error (HTTP {response.status_code}): "
                     f"{response.text[:300]}",
                     retryable=True,
                 )

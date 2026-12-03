@@ -319,13 +319,12 @@ class GeminiLLMAdapter:
             if response.status_code < 400:
                 return _extract_gemini_text(response.json())
 
-            is_quota_or_rate = response.status_code in {429, 503} or (
-                response.status_code == 403 and "quota" in response.text.lower()
-            )
-            if is_quota_or_rate:
+            is_key_failover = response.status_code in {401, 403, 429, 503}
+            if is_key_failover:
+                default_cd = 300.0 if response.status_code in {401, 403} and "quota" not in response.text.lower() else None
                 cooldown = pool.mark_rate_limited(
                     api_key,
-                    retry_after_seconds=_parse_retry_after(response),
+                    retry_after_seconds=_parse_retry_after(response) or default_cd,
                 )
                 logger.warning(
                     "Gemini LLM key hit HTTP %d on model=%s; cooldown=%.0fs and failing over.",
@@ -334,7 +333,7 @@ class GeminiLLMAdapter:
                     cooldown,
                 )
                 last_error = LLMProviderError(
-                    f"Gemini LLM API rate/capacity limit (HTTP {response.status_code}): "
+                    f"Gemini LLM API key/capacity error (HTTP {response.status_code}): "
                     f"{response.text[:300]}",
                     retryable=True,
                     status_code=response.status_code,
