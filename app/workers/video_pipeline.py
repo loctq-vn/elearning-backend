@@ -23,11 +23,13 @@ from app.adapters.storage import (
 )
 from app.core.config import Settings, settings
 from app.db.models.schema import (
+    NotificationType,
     PipelineStep,
     StepStatus,
     VideoOverallStatus,
 )
 from app.db.session import async_session_factory
+from app.modules.notifications.service import NotificationService
 from app.modules.transcripts.repository import TranscriptRepository
 from app.modules.videos.repository import VideoRepository
 from app.workers.reindex import ReindexWorker
@@ -223,6 +225,14 @@ class VideoPipelineWorker:
                         MAX_ATTEMPTS,
                     )
                     await repo.mark_step_failure(claimed_job_id, error_msg, backoff_seconds=None)
+                    video = await repo.get_video_by_id(video_id)
+                    video_name = video.original_filename if video else str(video_id)
+                    await NotificationService(session).notify_admins(
+                        title="Xử lý video thất bại",
+                        body=f'Video "{video_name}" thất bại ở bước {step_type.value}: {error_msg}',
+                        type=NotificationType.SYSTEM,
+                        action_url=f"/admin/pipeline/{video_id}",
+                    )
                 await session.commit()
 
         finally:
@@ -416,11 +426,22 @@ class VideoPipelineWorker:
         if all_completed:
             video = await repo.get_video_by_id(video_id)
             if video:
+                was_completed = video.overall_status == VideoOverallStatus.COMPLETED
                 now = datetime.now(timezone.utc)
                 video.overall_status = VideoOverallStatus.COMPLETED
                 video.completed_at = video.completed_at or now
                 video.updated_at = now
                 await repo.db.flush()
+                if not was_completed:
+                    await NotificationService(repo.db).notify_admins(
+                        title="Xử lý video hoàn tất",
+                        body=(
+                            f'Video "{video.original_filename}" đã hoàn tất xử lý '
+                            "và sẵn sàng sử dụng."
+                        ),
+                        type=NotificationType.SYSTEM,
+                        action_url=f"/admin/pipeline/{video.id}",
+                    )
                 logger.info(
                     "All pipeline steps completed for video %s! Overall status -> COMPLETED",
                     video_id,

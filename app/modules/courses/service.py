@@ -12,7 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.storage import S3StorageAdapter, course_thumbnail_key
 from app.core.config import settings
 from app.core.errors import AppError
-from app.db.models.schema import CourseStatus, Lesson, LessonProgress, User, UserRole
+from app.db.models.schema import (
+    CourseStatus,
+    Lesson,
+    LessonProgress,
+    NotificationType,
+    User,
+    UserRole,
+)
 from app.modules.courses.repository import CourseRepository
 from app.modules.courses.schemas import (
     CategorySimple,
@@ -29,6 +36,7 @@ from app.modules.courses.schemas import (
     MyCourseItem,
     MyCourseListResponse,
 )
+from app.modules.notifications.service import NotificationService
 
 ALLOWED_THUMBNAIL_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_THUMBNAIL_SIZE = 5 * 1024 * 1024  # 5MB
@@ -266,6 +274,13 @@ class CourseService:
             source="free",
             first_lesson_id=first_lesson_id,
         )
+        await NotificationService(self.db).notify_user(
+            user_id=user_id,
+            title="Ghi danh khóa học thành công",
+            body=f'Bạn đã ghi danh thành công khóa học "{course.title}".',
+            type=NotificationType.COURSE,
+            action_url=f"/courses/{course.id}",
+        )
         await self.db.commit()
 
         return EnrollmentResponse(
@@ -454,9 +469,12 @@ class CourseService:
 
         # Check target status
         target_status = CourseStatus(status.lower()) if status else course.status
+        is_newly_published = (
+            target_status == CourseStatus.PUBLISHED and course.status != CourseStatus.PUBLISHED
+        )
         effective_instructor_id = instructor_id if instructor_id is not None else course.instructor_id
 
-        if target_status == CourseStatus.PUBLISHED and course.status != CourseStatus.PUBLISHED:
+        if is_newly_published:
             # Validate publish readiness
             if not effective_instructor_id:
                 raise AppError(
@@ -488,6 +506,14 @@ class CourseService:
         if thumbnail and thumbnail.filename:
             thumbnail_url = await self._handle_thumbnail_upload(course_id, thumbnail)
             course.thumbnail_url = thumbnail_url
+
+        if is_newly_published:
+            await NotificationService(self.db).notify_broadcast(
+                title="Khóa học mới vừa xuất bản",
+                body=f'Khóa học "{course.title}" đã sẵn sàng. Khám phá ngay!',
+                type=NotificationType.COURSE,
+                action_url=f"/courses/{course.id}",
+            )
 
         await self.db.commit()
         await self.db.refresh(course)
