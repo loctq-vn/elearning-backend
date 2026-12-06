@@ -170,7 +170,7 @@ async def test_unread_count_list_pagination_and_body_mapping() -> None:
                 notif_type=NotificationType.PAYMENT,
                 is_read=False,
                 action_url="/my-courses",
-                created_at=now - timedelta(minutes=30),
+                created_at=now + timedelta(minutes=10),
             )
             n2 = await _create_notification(
                 user_id=student.id,
@@ -179,7 +179,7 @@ async def test_unread_count_list_pagination_and_body_mapping() -> None:
                 notif_type=NotificationType.EXERCISE,
                 is_read=True,
                 action_url="/exercises/1",
-                created_at=now - timedelta(minutes=20),
+                created_at=now + timedelta(minutes=20),
             )
             n3 = await _create_notification(
                 user_id=None,
@@ -188,7 +188,7 @@ async def test_unread_count_list_pagination_and_body_mapping() -> None:
                 notif_type=NotificationType.SYSTEM,
                 is_read=False,
                 action_url=None,
-                created_at=now - timedelta(minutes=10),
+                created_at=now + timedelta(minutes=30),
             )
             n_other = await _create_notification(
                 user_id=other_user.id,
