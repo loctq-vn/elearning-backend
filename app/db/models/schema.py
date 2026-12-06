@@ -463,6 +463,12 @@ class Note(Base):
 
 class Question(Base):
     __tablename__ = "questions"
+    __table_args__ = (
+        CheckConstraint(
+            "theory_timestamp IS NULL OR theory_timestamp >= 0",
+            name="theory_timestamp_non_negative",
+        ),
+    )
 
     id: Mapped[UUIDPrimaryKey]
     content: Mapped[str] = mapped_column(Text, nullable=False)
@@ -471,6 +477,7 @@ class Question(Base):
     difficulty: Mapped[Difficulty] = mapped_column(enum_type(Difficulty), server_default="medium", nullable=False)
     lesson_id: Mapped[UUID | None] = mapped_column(ForeignKey("lessons.id", ondelete="SET NULL"))
     course_id: Mapped[UUID | None] = mapped_column(ForeignKey("courses.id", ondelete="SET NULL"))
+    theory_timestamp: Mapped[float | None] = mapped_column(Double)
     created_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -515,6 +522,10 @@ class ExamQuestion(Base):
     __tablename__ = "exam_questions"
     __table_args__ = (
         CheckConstraint("points >= 0", name="points_non_negative"),
+        CheckConstraint(
+            "theory_timestamp IS NULL OR theory_timestamp >= 0",
+            name="theory_timestamp_non_negative",
+        ),
         PrimaryKeyConstraint("exam_id", "question_id"),
     )
 
@@ -523,6 +534,7 @@ class ExamQuestion(Base):
     order_index: Mapped[int] = mapped_column(Integer, server_default=sql_text("0"), nullable=False)
     points: Mapped[int] = mapped_column(Integer, server_default=sql_text("1"), nullable=False)
     trigger_timestamp: Mapped[float | None] = mapped_column(Double)
+    theory_timestamp: Mapped[float | None] = mapped_column(Double)
 
 
 class ExerciseAttempt(Base):
