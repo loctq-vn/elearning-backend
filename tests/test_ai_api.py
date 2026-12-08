@@ -553,12 +553,15 @@ async def test_chat_history_and_suggested_questions() -> None:
         assert msgs[0]["id"] == str(log2_id)
         assert msgs[0]["sources"] == []
         assert msgs[0]["is_out_of_scope"] is True
+        assert "feedback" not in msgs[0]
         assert msgs[1]["content"] == "Base case để làm gì?"
         assert "sources" not in msgs[1]
         assert "is_out_of_scope" not in msgs[1]
+        assert "feedback" not in msgs[1]
         assert msgs[2]["id"] == str(log1_id)
         assert msgs[2]["sources"][0]["chunk_id"] == str(fx["chunk_paid_id"])
         assert msgs[2]["is_out_of_scope"] is False
+        assert "feedback" not in msgs[2]
         assert msgs[3]["content"] == "Đệ quy là gì?"
 
         # Explicit order=asc returns oldest first
@@ -680,6 +683,18 @@ async def test_ai_feedback_endpoint_and_ownership() -> None:
             json={"feedback": "up"},
         )
         assert missing_res.status_code == 404
+
+        # GET /chat-history restores persisted feedback on the AI message
+        hist_after = await ac.get(
+            f"/api/lessons/{fx['lesson_paid_id']}/chat-history",
+            headers={"Authorization": f"Bearer {fx['enrolled_token']}"},
+        )
+        assert hist_after.status_code == 200
+        hist_msgs = hist_after.json()["data"]
+        ai_item = next(m for m in hist_msgs if m["id"] == str(msg_id))
+        user_item = next(m for m in hist_msgs if m["role"] == "user")
+        assert ai_item["feedback"] == "down"
+        assert "feedback" not in user_item
 
     async with async_session_factory() as session:
         stored = (
@@ -1045,5 +1060,61 @@ async def test_summarize_endpoint_caching_validation_quota_and_errors() -> None:
             assert quota_res.status_code == 429
             assert quota_res.json()["error"]["code"] == "AI_QUOTA_EXCEEDED"
             assert quota_res.headers["X-AI-Summary-Remaining"] == "0"
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_ask_debug_timeout_hook_staging_and_production_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """X-Debug-AI-Timeout simulates 504/delay outside production without consuming daily quota."""
+    fx = await _seed_e3_fixture()
+    service = AIQAService(
+        embedding_adapter=_StubEmbeddingAdapter(),
+        llm_adapter=_StubLLMAdapter(),
+    )
+    app.dependency_overrides[get_ai_qa_service] = lambda: service
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            from app.modules.ai import service as ai_service_mod
+
+            monkeypatch.setattr(ai_service_mod.settings, "app_env", "staging")
+            res_504 = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/ask",
+                headers={
+                    "Authorization": f"Bearer {fx['enrolled_token']}",
+                    "X-Debug-AI-Timeout": "504",
+                },
+                json={"question": "Đệ quy là gì?", "video_position_seconds": 60.0},
+            )
+            assert res_504.status_code == 504
+            assert res_504.json()["error"]["code"] == "AI_TIMEOUT"
+
+            res_delay = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/ask",
+                headers={
+                    "Authorization": f"Bearer {fx['enrolled_token']}",
+                    "X-Debug-AI-Timeout": "delay:0.05",
+                },
+                json={"question": "Đệ quy là gì?", "video_position_seconds": 60.0},
+            )
+            assert res_delay.status_code == 200
+            # First real ask after 504 -> only 1 quota used
+            assert res_delay.json()["data"]["questions_remaining"] == res_delay.json()["data"]["daily_limit"] - 1
+
+            # Production ignores the debug header completely
+            monkeypatch.setattr(ai_service_mod.settings, "app_env", "production")
+            res_prod = await ac.post(
+                f"/api/lessons/{fx['lesson_paid_id']}/ask",
+                headers={
+                    "Authorization": f"Bearer {fx['enrolled_token']}",
+                    "X-Debug-AI-Timeout": "504",
+                },
+                json={"question": "Đệ quy là gì?", "video_position_seconds": 60.0},
+            )
+            assert res_prod.status_code == 200
     finally:
         app.dependency_overrides.clear()

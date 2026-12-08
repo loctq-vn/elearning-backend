@@ -106,3 +106,24 @@ def test_summary_prompt_uniformly_samples_very_long_transcripts() -> None:
     assert "Mục số 0000:" in bundle.user_prompt
     assert "Mục số 0449:" in bundle.user_prompt
     assert len(bundle.user_prompt) <= 95_000
+
+
+def test_build_suggested_questions_skips_greetings_and_grounds_in_chunks() -> None:
+    from app.modules.ai.service import _build_suggested_questions
+
+    chips = _build_suggested_questions(
+        "Bài 1: Khái niệm cốt lõi",
+        [
+            "Hello, xin chào các bạn, chào mừng các bạn quay lại với kênh TI TV. Hôm nay chúng ta tìm hiểu về IS NULL trong SQL Server.",
+            "Từ khóa IS NULL dùng để kiểm tra cột có giá trị rỗng hoặc chưa được nhập liệu hay không.",
+            "Ngược lại IS NOT NULL giúp lọc các bản ghi đã có dữ liệu đầy đủ trong bảng.",
+        ],
+    )
+    assert len(chips) == 4
+    assert any("Khái niệm cốt lõi" in item for item in chips)
+    assert all("xin chào" not in item.lower() and "quay lại với kênh" not in item.lower() for item in chips)
+    assert any("IS NULL" in item for item in chips)
+
+    empty_chips = _build_suggested_questions("Bài 2: Đệ quy trong Python", [])
+    assert len(empty_chips) == 4
+    assert any("Đệ quy trong Python" in item for item in empty_chips)

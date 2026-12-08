@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Query, Response, status
+from fastapi import APIRouter, Body, Depends, Header, Query, Response, status
 
 from app.core.rate_limit import enforce_ai_rate_limit_db
 from app.core.schemas import ApiResponse, ErrorResponse
@@ -95,6 +95,11 @@ async def ask_ai(
     lesson_id: UUID,
     payload: AskAIRequest,
     response: Response,
+    debug_ai_timeout: str | None = Header(
+        default=None,
+        alias="X-Debug-AI-Timeout",
+        include_in_schema=False,
+    ),
     current_user: User = Depends(_enforce_ai_ask_rate_limit),
     service: AIQAService = Depends(get_ai_qa_service),
 ) -> ApiResponse[AskAIResponse]:
@@ -104,6 +109,7 @@ async def ask_ai(
         user_role=current_user.role,
         lesson_id=lesson_id,
         payload=payload,
+        debug_timeout=debug_ai_timeout,
     )
     response.headers["X-AI-Questions-Remaining"] = str(result.questions_remaining)
     response.headers["X-AI-Daily-Limit"] = str(result.daily_limit)

@@ -1040,6 +1040,7 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | `content` | `string` | Nội dung tin nhắn |
 | `sources` | `array[AISource]?` | Nguồn trích dẫn (chỉ có khi `role = "ai"`) |
 | `is_out_of_scope` | `boolean?` | `true` nếu câu trả lời bị từ chối ngoài phạm vi (chỉ có khi `role = "ai"`) |
+| `feedback` | `string?` | `"up"` \| `"down"` \| `null` (chỉ có trên `role = "ai"` khi học viên đã đánh giá `4.4`; nếu chưa đánh giá sẽ trả `null` / lược bỏ khỏi JSON) |
 | `created_at` | `string (ISO 8601)` | Thời điểm gửi |
 
 **Mã lỗi:** `403 NOT_ENROLLED`, `404 NOT_FOUND` (`lesson_id` không tồn tại hoặc khóa học chưa publish).

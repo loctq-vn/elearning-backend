@@ -59,6 +59,7 @@ class ChatMessageOut(BaseModel):
     content: str
     sources: list[AISourceOut] | None = None
     is_out_of_scope: bool | None = None
+    feedback: Literal["up", "down"] | None = None
     created_at: datetime
 
 

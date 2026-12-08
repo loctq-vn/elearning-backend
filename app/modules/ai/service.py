@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -37,6 +39,7 @@ from app.adapters.ai.prompts import (
     parse_summary_output,
 )
 from app.adapters.ai.prompts.summarize import MIN_SUMMARY_TRANSCRIPT_WORDS
+from app.core.config import settings
 from app.core.errors import AppError
 from app.db.models.schema import (
     AIFeedback,
@@ -515,33 +518,203 @@ def _extract_lesson_topic(lesson_title: str) -> str:
     return cleaned or lesson_title.strip()
 
 
-def _extract_snippet_focus(snippet_texts: Sequence[str]) -> str | None:
-    """Pull a short phrase from early transcript chunks to personalize one suggested question."""
-    for raw in snippet_texts:
-        normalized = " ".join(raw.split())
-        if not normalized:
+_GREETING_RE = re.compile(
+    r"(?:^|\b)(?:hello|xin\s+chào|chào\s+mừng|quay\s+lại\s+với\s+kênh|"
+    r"cảm\s+ơn\s+các\s+bạn|đăng\s+ký\s+kênh|subscribe|hẹn\s+gặp\s+lại)(?:\b|$)",
+    flags=re.IGNORECASE,
+)
+
+
+def _clean_focus_phrase(text: str, max_chars: int = 85) -> str:
+    cleaned = " ".join(text.strip().split()).strip(" ,.;:-–\"'")
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cut = cleaned[:max_chars].rsplit(" ", 1)[0].strip(" ,.;:-–\"'")
+    return cut if len(cut) >= 20 else cleaned[:max_chars].strip(" ,.;:-–\"'")
+
+
+def _extract_focus_from_chunk(raw: str) -> str | None:
+    """Extract one substantive, non-greeting phrase from a single transcript chunk."""
+    normalized = " ".join(raw.split())
+    if not normalized:
+        return None
+
+    # Prefer punctuated sentences that are not purely intro/outro greetings.
+    sentences = [p.strip(" ,.;:-") for p in re.split(r"[.!?]+\s+", normalized) if p.strip()]
+    for sent in sentences:
+        if _GREETING_RE.search(sent):
+            # If Whisper fused a greeting with real content (no punctuation), skip past the greeting.
+            if len(sent) > 120:
+                stripped = re.split(r",\s+", sent, maxsplit=1)
+                if len(stripped) == 2 and not _GREETING_RE.search(stripped[1][:60]):
+                    candidate = _clean_focus_phrase(stripped[1])
+                    if len(candidate) >= 18:
+                        return candidate
             continue
-        first_sentence = re.split(r"[.!?]\s+", normalized, maxsplit=1)[0].strip(" ,.;:-")
-        if 12 <= len(first_sentence) <= 80:
-            return first_sentence
+        if len(sent) >= 18:
+            return _clean_focus_phrase(sent)
+
+    # Fallback for unpunctuated Whisper chunks: scan comma clauses or skip leading greeting slice.
+    for clause in (c.strip(" ,.;:-") for c in re.split(r",\s+", normalized) if c.strip()):
+        if not _GREETING_RE.search(clause) and len(clause) >= 20:
+            return _clean_focus_phrase(clause)
+
+    body = normalized
+    if _GREETING_RE.search(normalized[:90]) and len(normalized) > 110:
+        body = normalized[70:]
+        if " " in body[:20]:
+            body = body.split(" ", 1)[1]
+    candidate = _clean_focus_phrase(body)
+    if len(candidate) >= 18 and not _GREETING_RE.search(candidate):
+        return candidate
     return None
 
 
+def _extract_snippet_focuses(snippet_texts: Sequence[str], *, max_items: int = 3) -> list[str]:
+    """Pull up to ``max_items`` distinct substantive phrases from lesson transcript chunks."""
+    focuses: list[str] = []
+    seen_prefixes: set[str] = set()
+    for raw in snippet_texts:
+        candidate = _extract_focus_from_chunk(raw)
+        if not candidate:
+            continue
+        prefix = candidate[:24].lower()
+        if prefix in seen_prefixes:
+            continue
+        seen_prefixes.add(prefix)
+        focuses.append(candidate)
+        if len(focuses) >= max_items:
+            break
+    return focuses
+
+
 def _build_suggested_questions(lesson_title: str, snippet_texts: Sequence[str]) -> list[str]:
-    """Generate 4 concise, lesson-scoped starter questions for the AI Tutor chat UI."""
+    """Generate 4 concise, lesson-grounded starter questions for the AI Tutor chat UI."""
     topic = _extract_lesson_topic(lesson_title)
-    focus = _extract_snippet_focus(snippet_texts)
+    focuses = _extract_snippet_focuses(snippet_texts, max_items=3)
+    f1 = focuses[0] if len(focuses) > 0 else None
+    f2 = focuses[1] if len(focuses) > 1 else None
+    f3 = focuses[2] if len(focuses) > 2 else None
+
     suggestions = [
-        f"Tóm tắt các ý chính của bài \"{topic}\" là gì?",
-        f"Khái niệm quan trọng nhất trong bài \"{topic}\" được giải thích như thế nào?",
         (
-            f"Trong bài có nhắc tới \"{focus}\", phần này hoạt động ra sao?"
-            if focus
-            else f"Có ví dụ minh họa nào giúp hiểu rõ hơn về {topic} trong bài giảng?"
+            f"Trong bài \"{topic}\", nội dung \"{f1}\" được giải thích như thế nào?"
+            if f1
+            else f"Khái niệm quan trọng nhất trong bài \"{topic}\" được giải thích như thế nào?"
         ),
-        f"Những lỗi thường gặp hoặc điểm cần lưu ý khi áp dụng {topic} là gì?",
+        (
+            f"Trong bài có nhắc tới \"{f2}\", phần này hoạt động ra sao?"
+            if f2
+            else (
+                f"Trong bài có nhắc tới \"{f1}\", phần này hoạt động ra sao?"
+                if f1
+                else f"Tóm tắt các ý chính của bài \"{topic}\" là gì?"
+            )
+        ),
+        (
+            f"Ví dụ minh họa cho phần \"{f3}\" trong bài giảng là gì?"
+            if f3
+            else (
+                f"Có ví dụ minh họa nào cho \"{f1}\" trong bài giảng không?"
+                if f1
+                else f"Có ví dụ minh họa nào giúp hiểu rõ hơn về {topic} trong bài giảng?"
+            )
+        ),
+        (
+            f"Những điểm cần lưu ý khi áp dụng \"{f1}\" trong bài \"{topic}\" là gì?"
+            if f1
+            else f"Những lỗi thường gặp hoặc điểm cần lưu ý khi áp dụng {topic} là gì?"
+        ),
     ]
     return suggestions[:4]
+
+
+_SUGGESTED_QUESTIONS_CACHE: dict[tuple[UUID, str], tuple[float, list[str]]] = {}
+_SUGGESTED_CACHE_TTL_SECONDS = 3600.0
+_SUGGESTED_LLM_TIMEOUT_SECONDS = 8.0
+
+
+def _parse_suggested_questions_json(raw_text: str) -> list[str] | None:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    questions: list[str] = []
+    seen: set[str] = set()
+    for item in parsed:
+        if not isinstance(item, str):
+            continue
+        q = " ".join(item.strip().split())
+        if 8 <= len(q) <= 180 and q.lower() not in seen:
+            seen.add(q.lower())
+            questions.append(q)
+            if len(questions) >= 4:
+                break
+    return questions if len(questions) >= 3 else None
+
+
+def _build_suggested_questions_prompt(lesson_title: str, snippet_texts: Sequence[str]) -> tuple[str, str]:
+    system_prompt = (
+        "Bạn là trợ lý tạo gợi ý câu hỏi học tập. Dựa hoàn toàn vào các đoạn transcript được cung cấp, "
+        "hãy tạo đúng 4 câu hỏi ngắn gọn bằng tiếng Việt (tối đa 120 ký tự/câu) mà học viên có thể bấm hỏi AI "
+        "và AI chắc chắn trả lời được từ nội dung bài giảng. Tự chuẩn hóa lỗi nhận dạng giọng nói nếu rõ ngữ cảnh "
+        "(ví dụ 'isnôn' -> 'IS NULL', 'Helving' -> 'HAVING'). Không tạo câu hỏi về lời chào mở đầu. "
+        "Chỉ trả về mảng JSON thuần gồm 4 chuỗi, không kèm giải thích hay markdown."
+    )
+    excerpts = "\n\n".join(
+        f"[Đoạn {idx}]\n{' '.join(chunk.split())[:900]}"
+        for idx, chunk in enumerate(snippet_texts[:6], start=1)
+        if chunk.strip()
+    )
+    user_prompt = f"Tiêu đề bài giảng: {lesson_title}\n\nNội dung bài giảng:\n{excerpts}"
+    return system_prompt, user_prompt
+
+
+async def _generate_llm_suggested_questions(
+    *,
+    llm_adapter: LLMProvider,
+    lesson_id: UUID,
+    lesson_title: str,
+    snippet_texts: Sequence[str],
+    primary_model: str,
+    fallback_model: str,
+) -> list[str] | None:
+    if not snippet_texts:
+        return None
+    digest = hashlib.sha256("\n".join(snippet_texts).encode("utf-8")).hexdigest()[:16]
+    cache_key = (lesson_id, digest)
+    now = time.monotonic()
+    cached = _SUGGESTED_QUESTIONS_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) < _SUGGESTED_CACHE_TTL_SECONDS:
+        return list(cached[1])
+
+    sys_prompt, usr_prompt = _build_suggested_questions_prompt(lesson_title, snippet_texts)
+    try:
+        result = await asyncio.wait_for(
+            llm_adapter.generate_answer(
+                system_prompt=sys_prompt,
+                user_prompt=usr_prompt,
+                primary_model=primary_model,
+                fallback_model=fallback_model,
+            ),
+            timeout=_SUGGESTED_LLM_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        logger.debug("LLM suggested-questions fallback for lesson=%s: %s", lesson_id, exc)
+        return None
+
+    questions = _parse_suggested_questions_json(result.text)
+    if questions is not None:
+        if len(_SUGGESTED_QUESTIONS_CACHE) > 500:
+            _SUGGESTED_QUESTIONS_CACHE.clear()
+        _SUGGESTED_QUESTIONS_CACHE[cache_key] = (now, list(questions))
+    return questions
 
 
 def _parse_stored_sources(raw_sources: object) -> list[AISourceOut]:
@@ -570,18 +743,25 @@ def _expand_qa_log_messages(
         content=log.question,
         sources=None,
         is_out_of_scope=None,
+        feedback=None,
         created_at=log.created_at,
     )
     if log.answer is None:
         return [user_msg]
 
     sources = _parse_stored_sources(log.sources)
+    feedback_value: Literal["up", "down"] | None = (
+        "up"
+        if log.feedback == AIFeedback.UP
+        else ("down" if log.feedback == AIFeedback.DOWN else None)
+    )
     ai_msg = ChatMessageOut(
         id=log.id,
         role="ai",
         content=log.answer,
         sources=sources,
         is_out_of_scope=(len(sources) == 0),
+        feedback=feedback_value,
         created_at=log.created_at,
     )
     return [ai_msg, user_msg] if order == "desc" else [user_msg, ai_msg]
@@ -602,6 +782,51 @@ def _raise_quota_exceeded(*, daily_limit: int, reset_at: datetime) -> None:
             "X-AI-Daily-Limit": str(daily_limit),
         },
     )
+
+
+def _parse_debug_delay_seconds(raw_value: str) -> float | None:
+    try:
+        seconds = float(raw_value.strip())
+    except ValueError:
+        return None
+    if seconds <= 0.0:
+        return None
+    return min(seconds, 65.0)
+
+
+async def _apply_debug_timeout_hook(debug_timeout: str | None) -> None:
+    """Allow controlled delay/504 simulation via ``X-Debug-AI-Timeout`` outside production."""
+    if not debug_timeout or settings.app_env.strip().lower() == "production":
+        return
+
+    token = debug_timeout.strip().lower()
+    if token in {"504", "timeout", "ai_timeout"}:
+        raise AppError(
+            status_code=504,
+            code="AI_TIMEOUT",
+            message="AI xử lý quá lâu, vui lòng thử lại.",
+        )
+
+    if token.startswith("504:"):
+        delay_seconds = _parse_debug_delay_seconds(token.split(":", 1)[1])
+        if delay_seconds is not None:
+            await asyncio.sleep(delay_seconds)
+        raise AppError(
+            status_code=504,
+            code="AI_TIMEOUT",
+            message="AI xử lý quá lâu, vui lòng thử lại.",
+        )
+
+    if token.startswith("delay:"):
+        delay_seconds = _parse_debug_delay_seconds(token.split(":", 1)[1])
+        if delay_seconds is not None:
+            await asyncio.sleep(delay_seconds)
+            if delay_seconds >= 60.0:
+                raise AppError(
+                    status_code=504,
+                    code="AI_TIMEOUT",
+                    message="AI xử lý quá lâu, vui lòng thử lại.",
+                )
 
 
 class AIQAService:
@@ -630,6 +855,7 @@ class AIQAService:
         lesson_id: UUID,
         payload: AskAIRequest,
         now: datetime | None = None,
+        debug_timeout: str | None = None,
     ) -> AskAIResponse:
         """Execute lesson-scoped RAG Q&A without holding a DB transaction during AI calls."""
         started_at = time.monotonic()
@@ -660,6 +886,8 @@ class AIQAService:
                 lesson_id=lesson_id,
                 message_ids=payload.chat_history_ids or (),
             )
+
+        await _apply_debug_timeout_hook(debug_timeout)
 
         # Phase 2: External retrieval + LLM calls with no DB transaction held open.
         try:
@@ -905,13 +1133,23 @@ class AIQAService:
         """Return 3–4 contextual starter questions for one lesson (Spec 08 §4.3)."""
         async with self.session_factory() as session:
             ai_repo = AIRepository(session)
+            runtime_cfg = await ai_repo.get_runtime_config()
             lesson_ctx = _validate_lesson_enrollment_access(
                 await ai_repo.get_lesson_qa_context(lesson_id=lesson_id, user_id=user_id),
                 user_role=user_role,
             )
-            snippet_texts = await ai_repo.get_lesson_suggestion_texts(lesson_id=lesson_id, limit=4)
+            snippet_texts = await ai_repo.get_lesson_suggestion_texts(lesson_id=lesson_id, limit=6)
 
-        suggestions = _build_suggested_questions(lesson_ctx.lesson_title, snippet_texts)
+        suggestions = await _generate_llm_suggested_questions(
+            llm_adapter=self.llm_adapter,
+            lesson_id=lesson_id,
+            lesson_title=lesson_ctx.lesson_title,
+            snippet_texts=snippet_texts,
+            primary_model=runtime_cfg.llm_primary_model,
+            fallback_model=runtime_cfg.llm_fallback_model,
+        )
+        if suggestions is None:
+            suggestions = _build_suggested_questions(lesson_ctx.lesson_title, snippet_texts)
         return SuggestedQuestionsResponse(data=suggestions)
 
     async def submit_feedback(
