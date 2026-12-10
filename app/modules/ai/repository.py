@@ -121,6 +121,7 @@ class LessonQAContext:
     is_trial_allowed: bool
     is_enrolled: bool
     video_overall_status: VideoOverallStatus | None
+    video_duration_seconds: float | None = None
 
 
 def _resolve_timezone(tz_name: str) -> timezone | ZoneInfo:
@@ -595,7 +596,9 @@ class AIRepository:
                 Course.status.label("course_status"),
                 Lesson.title,
                 Lesson.is_trial_allowed,
+                Lesson.duration_seconds.label("lesson_duration_seconds"),
                 Video.overall_status,
+                Video.duration_seconds.label("video_duration_seconds"),
                 Enrollment.id.label("enrollment_id"),
             )
             .join(Course, Course.id == Lesson.course_id)
@@ -612,6 +615,15 @@ class AIRepository:
         row = (await self.db.execute(stmt)).first()
         if row is None:
             return None
+        video_duration_seconds = (
+            float(row.video_duration_seconds)
+            if row.video_duration_seconds is not None and row.video_duration_seconds > 0
+            else (
+                float(row.lesson_duration_seconds)
+                if row.lesson_duration_seconds is not None and row.lesson_duration_seconds > 0
+                else None
+            )
+        )
         return LessonQAContext(
             lesson_id=row.id,
             course_id=row.course_id,
@@ -621,6 +633,7 @@ class AIRepository:
             is_trial_allowed=bool(row.is_trial_allowed),
             is_enrolled=row.enrollment_id is not None,
             video_overall_status=row.overall_status,
+            video_duration_seconds=video_duration_seconds,
         )
 
     async def count_daily_qa_usage(

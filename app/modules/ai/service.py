@@ -30,6 +30,7 @@ from app.adapters.ai.llm import (
 )
 from app.adapters.ai.prompts import (
     DEFAULT_OUT_OF_SCOPE_ANSWER,
+    ParsedSummaryKeyTimestamp,
     build_no_match_answer,
     build_rag_prompt,
     build_summary_prompt,
@@ -37,6 +38,7 @@ from app.adapters.ai.prompts import (
     format_timestamp_label,
     parse_rag_answer,
     parse_summary_output,
+    sanitize_key_timestamps,
 )
 from app.adapters.ai.prompts.summarize import MIN_SUMMARY_TRANSCRIPT_WORDS
 from app.core.config import settings
@@ -1267,6 +1269,7 @@ class AISummaryService:
         day_start_utc, day_end_utc, next_midnight_local = local_day_bounds_utc(now=now)
         db_scope = SummaryScope.CHAPTER if payload.scope == "chapter" else SummaryScope.LESSON
         target_chapter_id = payload.chapter_id if payload.scope == "chapter" else None
+        max_duration_seconds: float | None = None
 
         # Phase 1: Access control, transcript check, cache lookup, and durable daily quota check.
         async with self.session_factory() as session:
@@ -1276,6 +1279,8 @@ class AISummaryService:
                 await ai_repo.get_lesson_qa_context(lesson_id=lesson_id, user_id=user_id),
                 user_role=user_role,
             )
+            if payload.scope == "full":
+                max_duration_seconds = lesson_ctx.video_duration_seconds
 
             chapter_title: str | None = None
             if payload.scope == "chapter":
@@ -1332,6 +1337,26 @@ class AISummaryService:
             )
             if cached is not None and not payload.force_regenerate:
                 cached_text, cached_timestamps = _deserialize_summary_content(cached.content)
+                sanitized_cached = sanitize_key_timestamps(
+                    [
+                        ParsedSummaryKeyTimestamp(
+                            label=item.label,
+                            start_time=item.start_time,
+                            end_time=item.end_time,
+                        )
+                        for item in cached_timestamps
+                    ],
+                    max_duration_seconds=max_duration_seconds,
+                    segments=segments,
+                )
+                cached_timestamps = [
+                    KeyTimestampOut(
+                        label=item.label,
+                        start_time=item.start_time,
+                        end_time=item.end_time,
+                    )
+                    for item in sanitized_cached
+                ]
                 remaining = max(0, runtime_cfg.ai_summary_daily_limit - used_today)
                 return SummarizeResponse(
                     summary=cached_text,
@@ -1354,6 +1379,7 @@ class AISummaryService:
             scope=payload.scope,
             chapter_title=chapter_title,
             segments=segments,
+            max_duration_seconds=max_duration_seconds,
         )
         try:
             llm_result = await self.llm_adapter.generate_answer(
@@ -1374,7 +1400,11 @@ class AISummaryService:
                 ),
             ) from exc
 
-        parsed = parse_summary_output(llm_result.text, segments=segments)
+        parsed = parse_summary_output(
+            llm_result.text,
+            segments=segments,
+            max_duration_seconds=max_duration_seconds,
+        )
         key_timestamps = [
             KeyTimestampOut(
                 label=item.label,

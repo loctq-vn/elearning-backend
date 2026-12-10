@@ -23,6 +23,7 @@ from app.adapters.ai.prompts.summarize import (
     build_summary_prompt,
     count_transcript_words,
     parse_summary_output,
+    sanitize_key_timestamps,
 )
 
 __all__ = [
@@ -46,4 +47,5 @@ __all__ = [
     "format_timestamp_label",
     "parse_rag_answer",
     "parse_summary_output",
+    "sanitize_key_timestamps",
 ]

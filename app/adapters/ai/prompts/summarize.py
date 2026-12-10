@@ -88,6 +88,7 @@ def build_summary_prompt(
     scope: Literal["full", "chapter"],
     chapter_title: str | None,
     segments: Sequence[SummarySegmentLike],
+    max_duration_seconds: float | None = None,
 ) -> SummaryPromptBundle:
     """Build versioned system and user prompts for full-lesson or chapter summarization."""
     if not segments:
@@ -99,6 +100,16 @@ def build_summary_prompt(
     ]
     if chapter_title and chapter_title.strip():
         meta_lines.append(f"- Chương: {chapter_title.strip()}")
+    if (
+        max_duration_seconds is not None
+        and math.isfinite(max_duration_seconds)
+        and max_duration_seconds > 0
+    ):
+        meta_lines.append(
+            f"- Thời lượng tối đa: {format_timestamp_label(max_duration_seconds)} "
+            f"({max_duration_seconds:.1f}s) — mọi mốc thời gian trong key_timestamps "
+            f"bắt buộc nằm trong [0, {max_duration_seconds:.1f}]"
+        )
 
     all_lines: list[str] = []
     total_chars = 0
@@ -153,10 +164,83 @@ def build_summary_prompt(
     )
 
 
+def _resolve_timestamp_upper_bound(
+    segments: Sequence[SummarySegmentLike],
+    max_duration_seconds: float | None,
+) -> float | None:
+    """Determine the valid upper timestamp bound from video duration or transcript segments."""
+    if (
+        max_duration_seconds is not None
+        and math.isfinite(max_duration_seconds)
+        and max_duration_seconds > 0
+    ):
+        return round(float(max_duration_seconds), 2)
+
+    max_seg_end = max(
+        (
+            float(seg.end_time)
+            for seg in segments
+            if seg.text and seg.text.strip() and math.isfinite(float(seg.end_time))
+        ),
+        default=0.0,
+    )
+    if max_seg_end > 0:
+        return round(max_seg_end, 2)
+    return None
+
+
+def sanitize_key_timestamps(
+    items: Sequence[ParsedSummaryKeyTimestamp],
+    *,
+    max_duration_seconds: float | None = None,
+    segments: Sequence[SummarySegmentLike] = (),
+) -> list[ParsedSummaryKeyTimestamp]:
+    """Filter out-of-range key timestamps, clamp ``end_time``, and sort chronologically."""
+    upper_bound = _resolve_timestamp_upper_bound(segments, max_duration_seconds)
+    sanitized: list[ParsedSummaryKeyTimestamp] = []
+    for item in items:
+        label = item.label.strip()
+        if not label:
+            continue
+        start_s = _coerce_timestamp_float(item.start_time)
+        if start_s is None:
+            continue
+        if upper_bound is not None and start_s > upper_bound:
+            continue
+
+        end_s = _coerce_timestamp_float(item.end_time)
+        safe_end = max(start_s, end_s if end_s is not None else start_s)
+        if upper_bound is not None and safe_end > upper_bound:
+            safe_end = max(start_s, round(upper_bound, 2))
+
+        sanitized.append(
+            ParsedSummaryKeyTimestamp(
+                label=label,
+                start_time=start_s,
+                end_time=safe_end,
+            )
+        )
+
+    sanitized.sort(key=lambda ts: (ts.start_time, ts.end_time))
+    return sanitized
+
+
 def _fallback_key_timestamps(
     segments: Sequence[SummarySegmentLike],
+    *,
+    max_duration_seconds: float | None = None,
 ) -> list[ParsedSummaryKeyTimestamp]:
-    non_empty = [seg for seg in segments if seg.text and seg.text.strip()]
+    upper_bound = _resolve_timestamp_upper_bound(segments, max_duration_seconds)
+    non_empty = [
+        seg
+        for seg in segments
+        if seg.text
+        and seg.text.strip()
+        and (
+            upper_bound is None
+            or round(max(0.0, float(seg.start_time)), 2) <= upper_bound
+        )
+    ]
     if not non_empty:
         return []
 
@@ -168,6 +252,8 @@ def _fallback_key_timestamps(
     for seg in picked:
         start_s = max(0.0, round(float(seg.start_time), 2))
         end_s = max(start_s, round(float(seg.end_time), 2))
+        if upper_bound is not None and end_s > upper_bound:
+            end_s = max(start_s, round(upper_bound, 2))
         snippet = " ".join(seg.text.split())
         label = snippet[:77].rstrip() + "..." if len(snippet) > 80 else snippet
         results.append(ParsedSummaryKeyTimestamp(label=label, start_time=start_s, end_time=end_s))
@@ -190,10 +276,12 @@ def parse_summary_output(
     raw_text: str,
     *,
     segments: Sequence[SummarySegmentLike],
+    max_duration_seconds: float | None = None,
 ) -> ParsedSummaryResult:
     """Parse structured JSON summary output with graceful Markdown fallback."""
     stripped = raw_text.strip()
     candidate = _JSON_FENCE_RE.sub("", stripped).strip()
+    upper_bound = _resolve_timestamp_upper_bound(segments, max_duration_seconds)
 
     try:
         payload = json.loads(candidate)
@@ -203,7 +291,7 @@ def parse_summary_output(
     if isinstance(payload, dict):
         raw_summary = payload.get("summary")
         if isinstance(raw_summary, str) and raw_summary.strip():
-            key_timestamps: list[ParsedSummaryKeyTimestamp] = []
+            raw_timestamps: list[ParsedSummaryKeyTimestamp] = []
             raw_items = payload.get("key_timestamps")
             if isinstance(raw_items, list):
                 for item in raw_items[:_MAX_KEY_TIMESTAMPS]:
@@ -215,15 +303,22 @@ def parse_summary_output(
                     if not isinstance(label, str) or not label.strip() or start_s is None:
                         continue
                     safe_end = max(start_s, end_s if end_s is not None else start_s)
-                    key_timestamps.append(
+                    raw_timestamps.append(
                         ParsedSummaryKeyTimestamp(
                             label=label.strip(),
                             start_time=start_s,
                             end_time=safe_end,
                         )
                     )
+            key_timestamps = sanitize_key_timestamps(
+                raw_timestamps,
+                max_duration_seconds=upper_bound,
+            )
             if not key_timestamps:
-                key_timestamps = _fallback_key_timestamps(segments)
+                key_timestamps = _fallback_key_timestamps(
+                    segments,
+                    max_duration_seconds=upper_bound,
+                )
             return ParsedSummaryResult(
                 summary=raw_summary.strip(),
                 key_timestamps=key_timestamps,
@@ -231,5 +326,8 @@ def parse_summary_output(
 
     return ParsedSummaryResult(
         summary=stripped,
-        key_timestamps=_fallback_key_timestamps(segments),
+        key_timestamps=_fallback_key_timestamps(
+            segments,
+            max_duration_seconds=upper_bound,
+        ),
     )

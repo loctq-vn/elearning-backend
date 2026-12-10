@@ -127,3 +127,49 @@ def test_build_suggested_questions_skips_greetings_and_grounds_in_chunks() -> No
     empty_chips = _build_suggested_questions("Bài 2: Đệ quy trong Python", [])
     assert len(empty_chips) == 4
     assert any("Đệ quy trong Python" in item for item in empty_chips)
+
+
+def test_summary_prompt_and_parser_validate_timestamps_against_duration() -> None:
+    segs = [
+        _Seg(text=" ".join(["nhập môn"] * 60), start_time=0.0, end_time=600.0),
+        _Seg(text=" ".join(["thực hành"] * 60), start_time=600.0, end_time=1316.0),
+    ]
+    bundle = build_summary_prompt(
+        lesson_title="Bài tập nhập môn",
+        scope="full",
+        chapter_title=None,
+        segments=segs,
+        max_duration_seconds=1316.0,
+    )
+    assert "21:56" in bundle.user_prompt
+    assert "1316.0" in bundle.user_prompt
+
+    # Drop timestamps starting past video duration (e.g. 33:16 = 1996s), clamp end_time, and sort ascending.
+    parsed = parse_summary_output(
+        (
+            '{"summary": "- Ý 1\\n- Ý 2", "key_timestamps": ['
+            '{"label": "Phần cuối", "start_time": 1200.0, "end_time": 1450.0}, '
+            '{"label": "Mốc ảo vượt video", "start_time": 1996.0, "end_time": 2050.0}, '
+            '{"label": "Mở đầu", "start_time": 10.0, "end_time": 120.0}'
+            "]}"
+        ),
+        segments=segs,
+        max_duration_seconds=1316.0,
+    )
+    assert [(ts.label, ts.start_time, ts.end_time) for ts in parsed.key_timestamps] == [
+        ("Mở đầu", 10.0, 120.0),
+        ("Phần cuối", 1200.0, 1316.0),
+    ]
+
+    # When every LLM timestamp exceeds video duration, fall back to valid transcript segments.
+    all_invalid = parse_summary_output(
+        (
+            '{"summary": "- Ý chính", "key_timestamps": ['
+            '{"label": "Quá dài", "start_time": 1996.0, "end_time": 2050.0}'
+            "]}"
+        ),
+        segments=segs,
+        max_duration_seconds=1316.0,
+    )
+    assert len(all_invalid.key_timestamps) == 2
+    assert all(0.0 <= ts.start_time <= ts.end_time <= 1316.0 for ts in all_invalid.key_timestamps)

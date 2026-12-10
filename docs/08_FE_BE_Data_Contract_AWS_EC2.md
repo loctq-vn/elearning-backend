@@ -1106,7 +1106,7 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | Field | Kiểu | Bắt buộc | Mô tả |
 |-------|------|:---:|-------|
 | `scope` | `string` | ❌ | `enum("full", "chapter")`. Default: `"full"` |
-| `chapter_id` | `string (UUID)` | ❌ | Bắt buộc nếu `scope = "chapter"` |
+| `chapter_id` | `string (UUID)` | ❌ | Bắt buộc nếu `scope = "chapter"` (UUID chương trong DB, lấy từ field `chapter_id` ở root response `GET /api/lessons/{lesson_id}` §2.7 hoặc `GET /api/courses/{course_id}` §2.5) |
 | `force_regenerate` | `boolean` | ❌ | `true` để bypass cache server-side. Default: `false` |
 
 **BE trả về (Response 200 — bọc `ApiResponse` theo Phụ lục C: `{"data": { ... }, "message": "OK"}`):**
@@ -1127,14 +1127,14 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | Field | Kiểu | Mô tả |
 |-------|------|-------|
 | `label` | `string` | Mô tả ngắn nội dung tại mốc |
-| `start_time` | `float` | Thời điểm (giây) |
-| `end_time` | `float` | Thời điểm kết thúc |
+| `start_time` | `float` | Thời điểm (giây); BE validate `0 <= start_time <= end_time <= duration` (với `scope = "full"`) |
+| `end_time` | `float` | Thời điểm kết thúc (giây) |
 
 **Mã lỗi:**
 
 | HTTP Code | Error Code | Ý nghĩa | FE hiển thị |
 |-----------|------------|----------|-------------|
-| `400` | `TRANSCRIPT_TOO_SHORT` | Nội dung < 100 từ để tóm tắt | Text: "Nội dung bài giảng quá ngắn để tóm tắt." |
+| `400` | `TRANSCRIPT_TOO_SHORT` | Bài giảng chưa có transcript hoặc nội dung < 100 từ để tóm tắt (nếu video chưa xử lý xong pipeline sẽ trả `422 VIDEO_NOT_READY`) | Text: "Nội dung bài giảng quá ngắn để tóm tắt." |
 | `400` | `VALIDATION_ERROR` | Thiếu `chapter_id` khi `scope = "chapter"` hoặc sai định dạng | Inline error |
 | `403` | `NOT_ENROLLED` | Chưa mua khóa học | Toast: "Vui lòng mua khóa học" |
 | `404` | `NOT_FOUND` | `lesson_id` / `chapter_id` không tồn tại hoặc khóa học chưa publish | Toast / Error state |
