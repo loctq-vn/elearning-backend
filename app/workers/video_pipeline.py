@@ -32,6 +32,7 @@ from app.db.session import async_session_factory
 from app.modules.notifications.service import NotificationService
 from app.modules.transcripts.repository import TranscriptRepository
 from app.modules.videos.repository import VideoRepository
+from app.workers.order_expiry import expire_pending_orders
 from app.workers.reindex import ReindexWorker
 
 logger = logging.getLogger("worker.video_pipeline")
@@ -90,6 +91,10 @@ class VideoPipelineWorker:
                     await self._sweep_orphans()
                 except Exception as exc:
                     logger.error("Error during orphan sweep: %s", exc)
+                try:
+                    await expire_pending_orders()
+                except Exception as exc:
+                    logger.error("Error during overdue order expiry sweep: %s", exc)
                 last_sweep = loop_now
 
             # 1b. Periodically clean up deactivated chunks/vectors past 7-day retention

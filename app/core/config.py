@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     payos_client_id: str = ""
     payos_api_key: str = ""
     payos_checksum_key: str = ""
+    payos_return_url: str = "http://localhost:8000/api/orders/payos-return"
+    payos_cancel_url: str = "http://localhost:8000/api/orders/payos-cancel"
+    order_ttl_seconds: int = 900
 
     smtp_host: str = ""
     smtp_port: int = 587

@@ -28,6 +28,7 @@ from app.modules.lessons.router import router as lessons_router
 from app.modules.notes.router import router as notes_router
 from app.modules.notifications.router import router as notifications_router
 from app.modules.orders.router import router as orders_router
+from app.modules.orders.router import webhook_router as payos_webhook_router
 from app.modules.progress.router import router as progress_router
 from app.modules.questions.router import router as questions_router
 from app.modules.transcripts.router import router as transcripts_router
@@ -147,6 +148,7 @@ for module_router in (
     notes_router,
     progress_router,
     orders_router,
+    payos_webhook_router,
     notifications_router,
     analytics_router,
 ):
