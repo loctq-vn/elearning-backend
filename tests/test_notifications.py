@@ -619,3 +619,50 @@ async def test_video_pipeline_completion_and_failure_notify_admins() -> None:
             category_ids=created_category_ids,
             user_ids=[admin.id, student.id],
         )
+
+
+@pytest.mark.asyncio
+async def test_notifications_debug_error_hook_staging_and_production_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """X-Debug-Notification-Error simulates 401/403/429/500 outside production."""
+    from app.modules.notifications import router as notif_router_mod
+
+    student, token = await _create_user(role=UserRole.STUDENT)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            monkeypatch.setattr(notif_router_mod.settings, "app_env", "staging")
+
+            for status_val, expected_code in (
+                ("401", "UNAUTHORIZED"),
+                ("403", "FORBIDDEN"),
+                ("429", "RATE_LIMITED"),
+                ("500", "INTERNAL_ERROR"),
+            ):
+                resp = await client.get(
+                    "/api/notifications",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "X-Debug-Notification-Error": status_val,
+                    },
+                )
+                assert resp.status_code == int(status_val)
+                assert resp.json()["error"]["code"] == expected_code
+                if status_val == "429":
+                    assert resp.headers.get("Retry-After") == "30"
+
+            # Production ignores the debug header completely
+            monkeypatch.setattr(notif_router_mod.settings, "app_env", "production")
+            resp_prod = await client.get(
+                "/api/notifications/unread-count",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Debug-Notification-Error": "500",
+                },
+            )
+            assert resp_prod.status_code == 200
+            assert "count" in resp_prod.json()
+    finally:
+        await _cleanup(user_ids=[student.id])

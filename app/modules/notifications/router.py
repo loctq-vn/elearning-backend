@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Header, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
+from app.core.errors import AppError
 from app.core.permissions import require_authenticated
 from app.core.schemas import ErrorResponse, PaginatedResponse
 from app.db.models.schema import User
@@ -32,6 +34,46 @@ _AUTH_ERRORS: dict[int | str, dict[str, object]] = {
 }
 
 
+async def _apply_debug_notification_error(
+    debug_error: str | None = Header(
+        default=None,
+        alias="X-Debug-Notification-Error",
+        include_in_schema=False,
+    ),
+) -> None:
+    """Allow controlled 401/403/429/500 simulation on staging via header outside production."""
+    if not debug_error or settings.app_env.strip().lower() == "production":
+        return
+
+    token = debug_error.strip().lower()
+    if token in {"401", "unauthorized"}:
+        raise AppError(
+            status_code=401,
+            code="UNAUTHORIZED",
+            message="Phiên đăng nhập không hợp lệ (staging debug).",
+        )
+    if token in {"403", "forbidden"}:
+        raise AppError(
+            status_code=403,
+            code="FORBIDDEN",
+            message="Bạn không có quyền truy cập thông báo này (staging debug).",
+        )
+    if token in {"429", "rate_limited"}:
+        raise AppError(
+            status_code=429,
+            code="RATE_LIMITED",
+            message="Bạn gửi yêu cầu quá nhanh. Vui lòng thử lại sau 30 giây.",
+            details={"retry_after_seconds": 30},
+            headers={"Retry-After": "30"},
+        )
+    if token in {"500", "internal_error"}:
+        raise AppError(
+            status_code=500,
+            code="INTERNAL_ERROR",
+            message="Đã xảy ra lỗi hệ thống (staging debug).",
+        )
+
+
 @router.get(
     "/unread-count",
     response_model=UnreadCountOut,
@@ -40,6 +82,7 @@ _AUTH_ERRORS: dict[int | str, dict[str, object]] = {
     responses=_AUTH_ERRORS,
 )
 async def get_unread_count(
+    _: None = Depends(_apply_debug_notification_error),
     current_user: User = Depends(require_authenticated),
     db: AsyncSession = Depends(get_db_session),
 ) -> UnreadCountOut:
@@ -63,6 +106,7 @@ async def get_unread_count(
 async def list_notifications(
     page: int = Query(1, ge=1, description="Trang hiện tại"),
     page_size: int = Query(20, ge=1, le=100, description="Số thông báo mỗi trang"),
+    _: None = Depends(_apply_debug_notification_error),
     current_user: User = Depends(require_authenticated),
     db: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[NotificationItemOut]:
@@ -89,6 +133,7 @@ async def list_notifications(
 )
 async def mark_notification_read(
     notification_id: UUID,
+    _: None = Depends(_apply_debug_notification_error),
     current_user: User = Depends(require_authenticated),
     db: AsyncSession = Depends(get_db_session),
 ) -> NotificationReadOut:
