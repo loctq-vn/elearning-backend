@@ -17,6 +17,10 @@ from app.core.security import get_password_hash, verify_password
 from app.db.models.schema import User, UserRole
 from app.modules.users.repository import UsersRepository
 from app.modules.users.schemas import (
+    AdminStudentAttemptItem,
+    AdminStudentEnrollmentItem,
+    AdminStudentOrderItem,
+    AdminUserDetail,
     AdminUserItem,
     ChangePasswordRequest,
     LockUserResponse,
@@ -255,8 +259,17 @@ class UsersService:
             page_size=page_size,
         )
 
-    async def get_admin_user_detail(self, user_id: UUID) -> AdminUserItem:
-        """Fetch detail of a single student user for the admin portal."""
+    async def _ensure_student_exists(self, user_id: UUID) -> None:
+        """Raise 404 NOT_FOUND if the target student does not exist or is not a student."""
+        if not await self.repo.student_exists_for_admin(user_id):
+            raise AppError(
+                status_code=404,
+                code="NOT_FOUND",
+                message="Không tìm thấy học viên.",
+            )
+
+    async def get_admin_user_detail(self, user_id: UUID) -> AdminUserDetail:
+        """Fetch detail and summary metrics of a single student user for the admin portal."""
         record = await self.repo.get_student_for_admin(user_id)
         if record is None:
             raise AppError(
@@ -265,7 +278,79 @@ class UsersService:
                 message="Không tìm thấy học viên.",
             )
         user, count = record
-        return self._to_admin_user_item(user, count)
+        stats = await self.repo.get_student_detail_stats(user_id)
+        return AdminUserDetail(
+            id=user.id,
+            full_name=user.full_name,
+            email=user.email,
+            avatar_url=user.avatar_url,
+            role=user.role.value if hasattr(user.role, "value") else str(user.role),
+            is_verified=user.is_verified,
+            is_locked=user.is_locked,
+            enrolled_courses_count=count,
+            created_at=user.created_at,
+            completed_courses_count=stats["completed_courses_count"],
+            total_study_hours=stats["total_study_hours"],
+            total_attempts_count=stats["total_attempts_count"],
+            total_spent_amount=stats["total_spent_amount"],
+        )
+
+    async def list_admin_student_enrollments(
+        self,
+        user_id: UUID,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> PaginatedResponse[AdminStudentEnrollmentItem]:
+        """Fetch paginated enrolled courses and learning progress for a student."""
+        await self._ensure_student_exists(user_id)
+        rows, total = await self.repo.list_student_enrollments_for_admin(
+            user_id,
+            page=page,
+            page_size=page_size,
+        )
+        items = [AdminStudentEnrollmentItem(**row) for row in rows]
+        return build_paginated_response(items, total=total, page=page, page_size=page_size)
+
+    async def list_admin_student_attempts(
+        self,
+        user_id: UUID,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        course_id: UUID | None = None,
+        status: str | None = None,
+    ) -> PaginatedResponse[AdminStudentAttemptItem]:
+        """Fetch paginated exam/exercise attempt history for a student."""
+        await self._ensure_student_exists(user_id)
+        rows, total = await self.repo.list_student_attempts_for_admin(
+            user_id,
+            page=page,
+            page_size=page_size,
+            course_id=course_id,
+            status=status,
+        )
+        items = [AdminStudentAttemptItem(**row) for row in rows]
+        return build_paginated_response(items, total=total, page=page, page_size=page_size)
+
+    async def list_admin_student_orders(
+        self,
+        user_id: UUID,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        status: str | None = None,
+    ) -> PaginatedResponse[AdminStudentOrderItem]:
+        """Fetch paginated purchase order history for a student."""
+        await self._ensure_student_exists(user_id)
+        rows, total = await self.repo.list_student_orders_for_admin(
+            user_id,
+            page=page,
+            page_size=page_size,
+            status=status,
+        )
+        items = [AdminStudentOrderItem(**row) for row in rows]
+        return build_paginated_response(items, total=total, page=page, page_size=page_size)
 
     async def lock_user(
         self,

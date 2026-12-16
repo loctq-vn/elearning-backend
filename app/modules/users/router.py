@@ -23,6 +23,10 @@ from app.core.security import get_current_active_user
 from app.db.models.schema import User
 from app.db.session import get_db_session
 from app.modules.users.schemas import (
+    AdminStudentAttemptItem,
+    AdminStudentEnrollmentItem,
+    AdminStudentOrderItem,
+    AdminUserDetail,
     AdminUserItem,
     ChangePasswordRequest,
     LockUserResponse,
@@ -30,7 +34,7 @@ from app.modules.users.schemas import (
 )
 from app.modules.users.service import UsersService
 
-router = APIRouter(tags=["users"])
+router = APIRouter()
 
 
 # ==========================================
@@ -43,6 +47,7 @@ router = APIRouter(tags=["users"])
     status_code=status.HTTP_200_OK,
     response_model=ApiResponse[UserProfileResponse],
     summary="Xem hồ sơ cá nhân",
+    tags=["users"],
 )
 async def get_my_profile(
     current_user: User = Depends(get_current_active_user),
@@ -59,6 +64,7 @@ async def get_my_profile(
     status_code=status.HTTP_200_OK,
     response_model=ApiResponse[UserProfileResponse],
     summary="Cập nhật thông tin cá nhân",
+    tags=["users"],
 )
 async def update_my_profile(
     full_name: str | None = Form(None, description="Họ và tên mới (2-100 ký tự)"),
@@ -77,6 +83,7 @@ async def update_my_profile(
     status_code=status.HTTP_200_OK,
     response_model=ApiResponse[dict[str, str]],
     summary="Đổi mật khẩu trong ứng dụng",
+    tags=["users"],
 )
 async def change_my_password(
     payload: ChangePasswordRequest,
@@ -125,7 +132,7 @@ async def list_admin_users(
 @router.get(
     "/admin/users/{user_id}",
     status_code=status.HTTP_200_OK,
-    response_model=ApiResponse[AdminUserItem],
+    response_model=ApiResponse[AdminUserDetail],
     summary="Lấy chi tiết học viên (Admin)",
     tags=["admin-users"],
 )
@@ -133,11 +140,90 @@ async def get_admin_user_detail(
     user_id: UUID,
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db_session),
-) -> ApiResponse[AdminUserItem]:
-    """Lấy thông tin chi tiết của một học viên theo ID cho trang quản trị."""
+) -> ApiResponse[AdminUserDetail]:
+    """Lấy thông tin chi tiết và chỉ số tổng hợp của một học viên theo ID cho trang quản trị."""
     service = UsersService(db)
     user_detail = await service.get_admin_user_detail(user_id)
     return ApiResponse(data=user_detail)
+
+
+@router.get(
+    "/admin/users/{user_id}/enrollments",
+    status_code=status.HTTP_200_OK,
+    response_model=PaginatedResponse[AdminStudentEnrollmentItem],
+    summary="Lấy khóa học đã đăng ký và tiến độ học tập của học viên (Admin)",
+    tags=["admin-users"],
+)
+async def list_admin_student_enrollments(
+    user_id: UUID,
+    page: int = Query(1, ge=1, description="Trang hiện tại"),
+    page_size: int = Query(20, ge=1, le=100, description="Số lượng bản ghi mỗi trang"),
+    current_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> PaginatedResponse[AdminStudentEnrollmentItem]:
+    """Lấy danh sách khóa học đã đăng ký kèm tiến độ chi tiết của một học viên."""
+    service = UsersService(db)
+    return await service.list_admin_student_enrollments(
+        user_id,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get(
+    "/admin/users/{user_id}/attempts",
+    status_code=status.HTTP_200_OK,
+    response_model=PaginatedResponse[AdminStudentAttemptItem],
+    summary="Lấy lịch sử làm bài của học viên (Admin)",
+    tags=["admin-users"],
+)
+async def list_admin_student_attempts(
+    user_id: UUID,
+    page: int = Query(1, ge=1, description="Trang hiện tại"),
+    page_size: int = Query(20, ge=1, le=100, description="Số lượng bản ghi mỗi trang"),
+    course_id: UUID | None = Query(None, description="Lọc theo khóa học"),
+    status: Literal["in_progress", "submitted", "graded", "pending_grading"] | None = Query(
+        None, description="Lọc theo trạng thái lần làm bài"
+    ),
+    current_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> PaginatedResponse[AdminStudentAttemptItem]:
+    """Lấy lịch sử các lần làm bài kiểm tra / bài tập của một học viên."""
+    service = UsersService(db)
+    return await service.list_admin_student_attempts(
+        user_id,
+        page=page,
+        page_size=page_size,
+        course_id=course_id,
+        status=status,
+    )
+
+
+@router.get(
+    "/admin/users/{user_id}/orders",
+    status_code=status.HTTP_200_OK,
+    response_model=PaginatedResponse[AdminStudentOrderItem],
+    summary="Lấy lịch sử mua hàng của học viên (Admin)",
+    tags=["admin-users"],
+)
+async def list_admin_student_orders(
+    user_id: UUID,
+    page: int = Query(1, ge=1, description="Trang hiện tại"),
+    page_size: int = Query(20, ge=1, le=100, description="Số lượng bản ghi mỗi trang"),
+    status: Literal["pending", "paid", "failed", "cancelled", "expired"] | None = Query(
+        None, description="Lọc theo trạng thái đơn hàng"
+    ),
+    current_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> PaginatedResponse[AdminStudentOrderItem]:
+    """Lấy lịch sử đơn hàng mua khóa học của một học viên."""
+    service = UsersService(db)
+    return await service.list_admin_student_orders(
+        user_id,
+        page=page,
+        page_size=page_size,
+        status=status,
+    )
 
 
 @router.put(

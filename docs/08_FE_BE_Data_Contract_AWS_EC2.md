@@ -1919,12 +1919,17 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 
 ### 11.4 Quản lý học viên (Admin)
 
+> Màn hình: `A-17` / `ADM-13` (Danh sách học viên & Chi tiết học viên)
+
 | # | Hành động | Endpoint |
 |---|-----------|----------|
 | 11.4a | Lấy danh sách học viên | `GET /api/admin/users` |
 | 11.4b | Khóa tài khoản học viên | `PUT /api/admin/users/{user_id}/lock` |
 | 11.4c | Mở khóa tài khoản học viên | `PUT /api/admin/users/{user_id}/unlock` |
 | 11.4d | Lấy chi tiết học viên | `GET /api/admin/users/{user_id}` |
+| 11.4e | Lấy khóa học đã đăng ký & tiến độ học viên | `GET /api/admin/users/{user_id}/enrollments` |
+| 11.4f | Lấy lịch sử làm bài của học viên | `GET /api/admin/users/{user_id}/attempts` |
+| 11.4g | Lấy lịch sử mua hàng của học viên | `GET /api/admin/users/{user_id}/orders` |
 
 **11.4a — FE gửi lên (Query Params):**
 
@@ -1934,7 +1939,7 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | `search` | `string` | ❌ | Tìm theo tên hoặc email |
 | `status` | `string` | ❌ | `enum("active", "locked", "unverified")` |
 
-**11.4a — BE trả về:** Paginated list of `AdminUser` objects.
+**11.4a — BE trả về:** Paginated list of `AdminUser` objects. Chỉ trả về tài khoản có `role = "student"` và chưa xóa mềm (`deleted_at IS NULL`); không trả về tài khoản `admin`.
 
 **Object `AdminUser`:**
 
@@ -1960,9 +1965,89 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 
 **Mã lỗi:** `403 FORBIDDEN`, `404 NOT_FOUND`, `409 CANNOT_LOCK_ADMIN_SELF`.
 
-**11.4d — BE trả về (Response 200):** `ApiResponse` bọc object `AdminUser` (`{"data": AdminUser, "message": "OK"}`). Chỉ áp dụng cho tài khoản có `role = "student"` chưa xóa mềm (`deleted_at IS NULL`); các trường hợp khác hoặc không tồn tại trả về `404 NOT_FOUND`.
+**11.4d — BE trả về (Response 200):** `ApiResponse` bọc object `AdminUserDetail` (kế thừa `AdminUser` và bổ sung các chỉ số tổng hợp của học viên). Chỉ áp dụng cho tài khoản có `role = "student"` chưa xóa mềm (`deleted_at IS NULL`); các trường hợp khác hoặc không tồn tại trả về `404 NOT_FOUND`.
+
+**Object `AdminUserDetail` (mở rộng `AdminUser`):**
+
+| Field bổ sung | Kiểu | Mô tả |
+|-------|------|-------|
+| `completed_courses_count` | `int` | Số khóa học đã hoàn thành (`progress_percent >= 100`) |
+| `total_study_hours` | `float` | Tổng giờ đã học ước tính (giờ) |
+| `total_attempts_count` | `int` | Tổng số lần làm bài kiểm tra / bài tập |
+| `total_spent_amount` | `int` | Tổng tiền đã thanh toán thành công (VND) |
 
 **Mã lỗi:** `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 NOT_FOUND`.
+
+**11.4e — Lấy khóa học đã đăng ký & tiến độ học viên (`GET /api/admin/users/{user_id}/enrollments`):**
+
+- **Query Params:** `page` (default `1`), `page_size` (default `20`, max `100`).
+- **BE trả về:** `PaginatedResponse` chứa danh sách `AdminStudentEnrollment`.
+
+**Object `AdminStudentEnrollment`:**
+
+| Field | Kiểu | Mô tả |
+|-------|------|-------|
+| `course_id` | `string (UUID)` | FK khóa học |
+| `course_title` | `string` | Tên khóa học |
+| `thumbnail_url` | `string?` | Ảnh thu nhỏ khóa học |
+| `course_status` | `string` | `enum("draft", "published", "hidden")` |
+| `source` | `string` | Nguồn ghi danh (VD: `free`, `payment`, `payos`) |
+| `progress_percent` | `float` | % hoàn thành khóa học |
+| `completed_lessons` | `int` | Số bài học đã hoàn thành |
+| `total_lessons` | `int` | Tổng số bài học của khóa |
+| `last_lesson_id` | `string? (UUID)` | Bài giảng xem gần nhất |
+| `last_lesson_title` | `string?` | Tên bài giảng xem gần nhất |
+| `enrolled_at` | `string (ISO 8601)` | Thời điểm ghi danh |
+| `last_watched_at` | `string? (ISO 8601)` | Thời điểm học gần nhất |
+
+**11.4f — Lấy lịch sử làm bài của học viên (`GET /api/admin/users/{user_id}/attempts`):**
+
+- **Query Params:** `page` (default `1`), `page_size` (default `20`, max `100`), `course_id` (`UUID`, tùy chọn), `status` (`enum("in_progress", "submitted", "graded", "pending_grading")`, tùy chọn).
+- **BE trả về:** `PaginatedResponse` chứa danh sách `AdminStudentAttempt`.
+
+**Object `AdminStudentAttempt`:**
+
+| Field | Kiểu | Mô tả |
+|-------|------|-------|
+| `attempt_id` | `string (UUID)` | PK lần làm bài |
+| `exam_id` | `string (UUID)` | FK đề thi / bài tập |
+| `exam_title` | `string` | Tên đề thi / bài tập |
+| `exam_type` | `string` | `enum("in_video_quiz", "end_lesson_exam", "end_course_exam")` |
+| `course_id` | `string? (UUID)` | FK khóa học |
+| `course_title` | `string?` | Tên khóa học |
+| `lesson_id` | `string? (UUID)` | FK bài giảng (nếu có) |
+| `lesson_title` | `string?` | Tên bài giảng (nếu có) |
+| `attempt_number` | `int` | Số thứ tự lần làm bài |
+| `score` | `int?` | Điểm đạt được (`null` nếu chưa chấm xong) |
+| `max_score` | `int` | Tổng điểm tối đa |
+| `passing_score` | `int` | Điểm đạt (%) |
+| `is_passed` | `boolean?` | Đạt hay chưa (`null` nếu chưa chấm xong) |
+| `status` | `string` | `enum("in_progress", "submitted", "graded", "pending_grading")` |
+| `started_at` | `string (ISO 8601)` | Thời điểm bắt đầu làm bài |
+| `submitted_at` | `string? (ISO 8601)` | Thời điểm nộp bài |
+
+**11.4g — Lấy lịch sử mua hàng của học viên (`GET /api/admin/users/{user_id}/orders`):**
+
+- **Query Params:** `page` (default `1`), `page_size` (default `20`, max `100`), `status` (`enum("pending", "paid", "failed", "cancelled", "expired")`, tùy chọn).
+- **BE trả về:** `PaginatedResponse` chứa danh sách `AdminStudentOrder`.
+
+**Object `AdminStudentOrder`:**
+
+| Field | Kiểu | Mô tả |
+|-------|------|-------|
+| `order_id` | `string (UUID)` | PK đơn hàng |
+| `order_code` | `string` | Mã đơn hàng |
+| `course_id` | `string (UUID)` | FK khóa học |
+| `course_title` | `string` | Tên khóa học |
+| `amount` | `int` | Số tiền (VND) |
+| `status` | `string` | `enum("pending", "paid", "failed", "cancelled", "expired")` |
+| `transaction_id` | `string?` | Mã giao dịch từ cổng thanh toán |
+| `failure_reason` | `string?` | Lý do thất bại (nếu có) |
+| `paid_at` | `string? (ISO 8601)` | Thời điểm thanh toán |
+| `expires_at` | `string (ISO 8601)` | Thời điểm hết hạn đơn hàng |
+| `created_at` | `string (ISO 8601)` | Thời điểm tạo đơn |
+
+**Mã lỗi chung cho 11.4e–11.4g:** `400 VALIDATION_ERROR`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 NOT_FOUND` (không tìm thấy học viên).
 
 ---
 
@@ -2351,6 +2436,9 @@ Tất cả response lỗi tuân theo format thống nhất:
 | 11.4b | Admin User | `PUT` | `/api/admin/users/{user_id}/lock` | ✅ | Web |
 | 11.4c | Admin User | `PUT` | `/api/admin/users/{user_id}/unlock` | ✅ | Web |
 | 11.4d | Admin User | `GET` | `/api/admin/users/{user_id}` | ✅ | Web |
+| 11.4e | Admin User | `GET` | `/api/admin/users/{user_id}/enrollments` | ✅ | Web |
+| 11.4f | Admin User | `GET` | `/api/admin/users/{user_id}/attempts` | ✅ | Web |
+| 11.4g | Admin User | `GET` | `/api/admin/users/{user_id}/orders` | ✅ | Web |
 | 12.1 | Report | `GET` | `/api/admin/dashboard` | ✅ | Web |
 | 12.2a | Report | `GET` | `/api/admin/revenue/summary` | ✅ | Web |
 | 12.2b | Report | `GET` | `/api/admin/revenue/chart` | ✅ | Web |
@@ -2446,6 +2534,9 @@ Tất cả response lỗi tuân theo format thống nhất:
 | 11.4b | `PUT /api/admin/users/{user_id}/lock` | ✅ | admin | ❌ | ❌ |
 | 11.4c | `PUT /api/admin/users/{user_id}/unlock` | ✅ | admin | ❌ | ❌ |
 | 11.4d | `GET /api/admin/users/{user_id}` | ✅ | admin | ❌ | ❌ |
+| 11.4e | `GET /api/admin/users/{user_id}/enrollments` | ✅ | admin | ❌ | ❌ |
+| 11.4f | `GET /api/admin/users/{user_id}/attempts` | ✅ | admin | ❌ | ❌ |
+| 11.4g | `GET /api/admin/users/{user_id}/orders` | ✅ | admin | ❌ | ❌ |
 | 12.1 | `GET /api/admin/dashboard` | ✅ | admin | ❌ | ❌ |
 | 12.2a | `GET /api/admin/revenue/summary` | ✅ | admin | ❌ | ❌ |
 | 12.2b | `GET /api/admin/revenue/chart` | ✅ | admin | ❌ | ❌ |
@@ -2631,11 +2722,11 @@ Tất cả response lỗi tuân theo format thống nhất:
 
 | Hạng mục | Số lượng |
 |----------|----------|
-> Số liệu dưới đây được đối chiếu khớp với bảng ở **PHỤ LỤC D** (tổng cộng 79 dòng endpoint).
+> Số liệu dưới đây được đối chiếu khớp với bảng ở **PHỤ LỤC D** (tổng cộng 82 dòng endpoint).
 
 | Hạng mục | Số lượng |
 |----------|----------|
-| Tổng số endpoint | **79** |
+| Tổng số endpoint | **82** |
 | Nhóm Authentication | **8** endpoint |
 | Nhóm Khóa học & Bài giảng | **18** endpoint |
 | Nhóm Tiến độ học tập | **2** endpoint |
@@ -2645,7 +2736,7 @@ Tất cả response lỗi tuân theo format thống nhất:
 | Nhóm Thanh toán | **4** endpoint |
 | Nhóm Pipeline video & Transcript | **9** endpoint |
 | Nhóm Thông báo | **3** endpoint |
-| Nhóm Hồ sơ cá nhân & quản lý học viên | **7** endpoint |
+| Nhóm Hồ sơ cá nhân & quản lý học viên | **10** endpoint |
 | Nhóm Báo cáo, Thống kê & Cài đặt hệ thống (Admin) | **9** endpoint |
 | Tổng mã lỗi cần phân biệt | **~19** error code riêng biệt |
 | Tổng data object được định nghĩa | **~36** object schema |
