@@ -1924,6 +1924,7 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | 11.4a | Lấy danh sách học viên | `GET /api/admin/users` |
 | 11.4b | Khóa tài khoản học viên | `PUT /api/admin/users/{user_id}/lock` |
 | 11.4c | Mở khóa tài khoản học viên | `PUT /api/admin/users/{user_id}/unlock` |
+| 11.4d | Lấy chi tiết học viên | `GET /api/admin/users/{user_id}` |
 
 **11.4a — FE gửi lên (Query Params):**
 
@@ -1958,6 +1959,10 @@ Bảng mã lỗi chuẩn toàn hệ thống (các mục sau chỉ tham chiếu, 
 | `is_locked` | `boolean` | Trạng thái sau cập nhật |
 
 **Mã lỗi:** `403 FORBIDDEN`, `404 NOT_FOUND`, `409 CANNOT_LOCK_ADMIN_SELF`.
+
+**11.4d — BE trả về (Response 200):** `ApiResponse` bọc object `AdminUser` (`{"data": AdminUser, "message": "OK"}`). Chỉ áp dụng cho tài khoản có `role = "student"` chưa xóa mềm (`deleted_at IS NULL`); các trường hợp khác hoặc không tồn tại trả về `404 NOT_FOUND`.
+
+**Mã lỗi:** `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 NOT_FOUND`.
 
 ---
 
@@ -2345,6 +2350,7 @@ Tất cả response lỗi tuân theo format thống nhất:
 | 11.4a | Admin User | `GET` | `/api/admin/users` | ✅ | Web |
 | 11.4b | Admin User | `PUT` | `/api/admin/users/{user_id}/lock` | ✅ | Web |
 | 11.4c | Admin User | `PUT` | `/api/admin/users/{user_id}/unlock` | ✅ | Web |
+| 11.4d | Admin User | `GET` | `/api/admin/users/{user_id}` | ✅ | Web |
 | 12.1 | Report | `GET` | `/api/admin/dashboard` | ✅ | Web |
 | 12.2a | Report | `GET` | `/api/admin/revenue/summary` | ✅ | Web |
 | 12.2b | Report | `GET` | `/api/admin/revenue/chart` | ✅ | Web |
@@ -2439,6 +2445,7 @@ Tất cả response lỗi tuân theo format thống nhất:
 | 11.4a | `GET /api/admin/users` | ✅ | admin | ❌ | ❌ |
 | 11.4b | `PUT /api/admin/users/{user_id}/lock` | ✅ | admin | ❌ | ❌ |
 | 11.4c | `PUT /api/admin/users/{user_id}/unlock` | ✅ | admin | ❌ | ❌ |
+| 11.4d | `GET /api/admin/users/{user_id}` | ✅ | admin | ❌ | ❌ |
 | 12.1 | `GET /api/admin/dashboard` | ✅ | admin | ❌ | ❌ |
 | 12.2a | `GET /api/admin/revenue/summary` | ✅ | admin | ❌ | ❌ |
 | 12.2b | `GET /api/admin/revenue/chart` | ✅ | admin | ❌ | ❌ |
@@ -2624,11 +2631,11 @@ Tất cả response lỗi tuân theo format thống nhất:
 
 | Hạng mục | Số lượng |
 |----------|----------|
-> Số liệu dưới đây được đối chiếu khớp với bảng ở **PHỤ LỤC D** (tổng cộng 78 dòng endpoint).
+> Số liệu dưới đây được đối chiếu khớp với bảng ở **PHỤ LỤC D** (tổng cộng 79 dòng endpoint).
 
 | Hạng mục | Số lượng |
 |----------|----------|
-| Tổng số endpoint | **78** |
+| Tổng số endpoint | **79** |
 | Nhóm Authentication | **8** endpoint |
 | Nhóm Khóa học & Bài giảng | **18** endpoint |
 | Nhóm Tiến độ học tập | **2** endpoint |
@@ -2638,7 +2645,7 @@ Tất cả response lỗi tuân theo format thống nhất:
 | Nhóm Thanh toán | **4** endpoint |
 | Nhóm Pipeline video & Transcript | **9** endpoint |
 | Nhóm Thông báo | **3** endpoint |
-| Nhóm Hồ sơ cá nhân & quản lý học viên | **6** endpoint |
+| Nhóm Hồ sơ cá nhân & quản lý học viên | **7** endpoint |
 | Nhóm Báo cáo, Thống kê & Cài đặt hệ thống (Admin) | **9** endpoint |
 | Tổng mã lỗi cần phân biệt | **~19** error code riêng biệt |
 | Tổng data object được định nghĩa | **~36** object schema |

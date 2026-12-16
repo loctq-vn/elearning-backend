@@ -217,6 +217,20 @@ class UsersService:
 
         return {"message": "Đổi mật khẩu thành công."}
 
+    @staticmethod
+    def _to_admin_user_item(user: User, enrolled_courses_count: int) -> AdminUserItem:
+        return AdminUserItem(
+            id=user.id,
+            full_name=user.full_name,
+            email=user.email,
+            avatar_url=user.avatar_url,
+            role=user.role.value if hasattr(user.role, "value") else str(user.role),
+            is_verified=user.is_verified,
+            is_locked=user.is_locked,
+            enrolled_courses_count=enrolled_courses_count,
+            created_at=user.created_at,
+        )
+
     async def list_admin_users(
         self,
         page: int = 1,
@@ -232,20 +246,7 @@ class UsersService:
             status=status,
         )
 
-        admin_items = [
-            AdminUserItem(
-                id=user.id,
-                full_name=user.full_name,
-                email=user.email,
-                avatar_url=user.avatar_url,
-                role=user.role.value if hasattr(user.role, "value") else str(user.role),
-                is_verified=user.is_verified,
-                is_locked=user.is_locked,
-                enrolled_courses_count=count,
-                created_at=user.created_at,
-            )
-            for user, count in items
-        ]
+        admin_items = [self._to_admin_user_item(user, count) for user, count in items]
 
         return build_paginated_response(
             admin_items,
@@ -253,6 +254,18 @@ class UsersService:
             page=page,
             page_size=page_size,
         )
+
+    async def get_admin_user_detail(self, user_id: UUID) -> AdminUserItem:
+        """Fetch detail of a single student user for the admin portal."""
+        record = await self.repo.get_student_for_admin(user_id)
+        if record is None:
+            raise AppError(
+                status_code=404,
+                code="NOT_FOUND",
+                message="Không tìm thấy học viên.",
+            )
+        user, count = record
+        return self._to_admin_user_item(user, count)
 
     async def lock_user(
         self,

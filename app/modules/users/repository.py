@@ -7,7 +7,7 @@ from uuid import UUID
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models.schema import Enrollment, RefreshToken, User
+from app.db.models.schema import Enrollment, RefreshToken, User, UserRole
 
 
 class UsersRepository:
@@ -54,6 +54,33 @@ class UsersRepository:
         )
         await self.db.execute(stmt)
 
+    @staticmethod
+    def _enrolled_courses_count_expr():
+        """Scalar subquery counting enrollments per user row."""
+        enrollment_count_subquery = (
+            select(func.count(Enrollment.id))
+            .where(Enrollment.user_id == User.id)
+            .correlate(User)
+            .scalar_subquery()
+        )
+        return func.coalesce(enrollment_count_subquery, 0).label("enrolled_courses_count")
+
+    async def get_student_for_admin(self, user_id: UUID) -> tuple[User, int] | None:
+        """Fetch a non-deleted student user with enrolled courses count for admin detail view."""
+        query = (
+            select(User, self._enrolled_courses_count_expr())
+            .where(
+                User.id == user_id,
+                User.role == UserRole.STUDENT,
+                User.deleted_at.is_(None),
+            )
+        )
+        result = await self.db.execute(query)
+        row = result.one_or_none()
+        if row is None:
+            return None
+        return row[0], int(row[1])
+
     async def list_users_for_admin(
         self,
         page: int = 1,
@@ -80,21 +107,13 @@ class UsersRepository:
         elif status == "unverified":
             conditions.append(User.is_verified.is_(False))
 
-        # Subquery to count enrollments per user
-        enrollment_count_subquery = (
-            select(func.count(Enrollment.id))
-            .where(Enrollment.user_id == User.id)
-            .correlate(User)
-            .scalar_subquery()
-        )
-
         # Count total records matching filters
         count_stmt = select(func.count(User.id)).where(*conditions)
         total = (await self.db.execute(count_stmt)).scalar() or 0
 
         # Query paginated results
         query = (
-            select(User, func.coalesce(enrollment_count_subquery, 0).label("enrolled_courses_count"))
+            select(User, self._enrolled_courses_count_expr())
             .where(*conditions)
             .order_by(User.created_at.desc())
             .offset((page - 1) * page_size)

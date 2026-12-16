@@ -122,6 +122,24 @@ async def list_admin_users(
     )
 
 
+@router.get(
+    "/admin/users/{user_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=ApiResponse[AdminUserItem],
+    summary="Lấy chi tiết học viên (Admin)",
+    tags=["admin-users"],
+)
+async def get_admin_user_detail(
+    user_id: UUID,
+    current_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[AdminUserItem]:
+    """Lấy thông tin chi tiết của một học viên theo ID cho trang quản trị."""
+    service = UsersService(db)
+    user_detail = await service.get_admin_user_detail(user_id)
+    return ApiResponse(data=user_detail)
+
+
 @router.put(
     "/admin/users/{user_id}/lock",
     status_code=status.HTTP_200_OK,

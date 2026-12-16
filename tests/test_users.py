@@ -470,6 +470,119 @@ async def test_admin_list_users_enrolled_courses_count() -> None:
 
 
 @pytest.mark.asyncio
+async def test_admin_get_student_detail_success() -> None:
+    """Test GET /api/admin/users/{user_id} returns AdminUserItem wrapped in ApiResponse."""
+    suffix = uuid4().hex[:8]
+    admin = await _create_test_user(
+        full_name="Admin Detail",
+        email=f"admin_detail_{suffix}@example.com",
+        role=UserRole.ADMIN,
+    )
+    admin_token = create_access_token(admin.id)
+
+    student = await _create_test_user(
+        full_name=f"Student Detail {suffix}",
+        email=f"student_detail_{suffix}@example.com",
+        avatar_url=f"https://cdn.example.com/avatars/{suffix}.png",
+        is_verified=True,
+        is_locked=False,
+    )
+
+    async with async_session_factory() as session:
+        course1 = Course(
+            id=uuid4(),
+            title=f"Course One {suffix}",
+            price=100000,
+            status=CourseStatus.PUBLISHED,
+        )
+        course2 = Course(
+            id=uuid4(),
+            title=f"Course Two {suffix}",
+            price=0,
+            status=CourseStatus.PUBLISHED,
+        )
+        session.add_all([course1, course2])
+        await session.flush()
+
+        session.add_all(
+            [
+                Enrollment(id=uuid4(), user_id=student.id, course_id=course1.id, source="test"),
+                Enrollment(id=uuid4(), user_id=student.id, course_id=course2.id, source="free"),
+            ]
+        )
+        await session.commit()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+        res = await ac.get(
+            f"/api/admin/users/{student.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["message"] == "OK"
+        detail = body["data"]
+        assert detail["id"] == str(student.id)
+        assert detail["full_name"] == f"Student Detail {suffix}"
+        assert detail["email"] == student.email
+        assert detail["avatar_url"] == f"https://cdn.example.com/avatars/{suffix}.png"
+        assert detail["role"] == "student"
+        assert detail["is_verified"] is True
+        assert detail["is_locked"] is False
+        assert detail["enrolled_courses_count"] == 2
+        assert detail["created_at"]
+        assert "password_hash" not in detail
+
+
+@pytest.mark.asyncio
+async def test_admin_get_student_detail_not_found_and_non_student() -> None:
+    """Test GET /api/admin/users/{user_id} returns 404 for missing, deleted, or admin IDs."""
+    suffix = uuid4().hex[:8]
+    admin = await _create_test_user(
+        full_name="Admin Lookup",
+        email=f"admin_lookup_{suffix}@example.com",
+        role=UserRole.ADMIN,
+    )
+    other_admin = await _create_test_user(
+        full_name="Other Admin",
+        email=f"other_admin_{suffix}@example.com",
+        role=UserRole.ADMIN,
+    )
+    deleted_student = await _create_test_user(
+        full_name="Deleted Student",
+        email=f"deleted_student_{suffix}@example.com",
+        role=UserRole.STUDENT,
+    )
+    async with async_session_factory() as session:
+        db_user = (
+            await session.execute(select(User).where(User.id == deleted_student.id))
+        ).scalar_one()
+        db_user.deleted_at = datetime.now(timezone.utc)
+        await session.commit()
+
+    admin_token = create_access_token(admin.id)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        missing_res = await ac.get(f"/api/admin/users/{uuid4()}", headers=headers)
+        assert missing_res.status_code == 404
+        assert missing_res.json()["error"]["code"] == "NOT_FOUND"
+
+        admin_res = await ac.get(f"/api/admin/users/{other_admin.id}", headers=headers)
+        assert admin_res.status_code == 404
+        assert admin_res.json()["error"]["code"] == "NOT_FOUND"
+
+        deleted_res = await ac.get(f"/api/admin/users/{deleted_student.id}", headers=headers)
+        assert deleted_res.status_code == 404
+        assert deleted_res.json()["error"]["code"] == "NOT_FOUND"
+
+        unauth_res = await ac.get(f"/api/admin/users/{uuid4()}")
+        assert unauth_res.status_code == 401
+        assert unauth_res.json()["error"]["code"] == "UNAUTHORIZED"
+
+
+@pytest.mark.asyncio
 async def test_admin_lock_and_unlock_student_workflow() -> None:
     """Test full lock and unlock cycle, session revocation, and API access denial."""
     suffix = uuid4().hex[:8]
@@ -630,6 +743,10 @@ async def test_rbac_student_cannot_access_admin_endpoints() -> None:
         list_res = await ac.get("/api/admin/users", headers=headers)
         assert list_res.status_code == 403
         assert list_res.json()["error"]["code"] == "FORBIDDEN"
+
+        detail_res = await ac.get(f"/api/admin/users/{uuid4()}", headers=headers)
+        assert detail_res.status_code == 403
+        assert detail_res.json()["error"]["code"] == "FORBIDDEN"
 
         lock_res = await ac.put(f"/api/admin/users/{uuid4()}/lock", headers=headers)
         assert lock_res.status_code == 403
